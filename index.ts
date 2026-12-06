@@ -41,7 +41,7 @@
  *
  * API key configuration: NANO_GPT_API_KEY wins over ~/.pi/agent/nano-gpt.json
  * (see loadKeyFromFile). The file key is backfilled into process.env so the
- * provider's apiKey ("$NANO_GPT_API_KEY") resolves per request. Pi's stored and
+ * provider's environment credential resolves per request. Pi's stored and
  * runtime credentials take precedence; web tools and ZDR commands resolve that
  * same live NanoGPT credential, independently of the active model provider.
  *
@@ -101,6 +101,8 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import { withBudgetRecovery, type BudgetMetadata } from "./chat-budget.ts";
 import { registerWebTools } from "./web-tools.ts";
 import { resolveWebApiKey } from "./web-auth.ts";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -321,8 +323,7 @@ interface RemoteArchitecture {
   output_modalities?: string[];
 }
 
-interface RemoteModel {
-  id: string;
+interface RemoteModel extends BudgetMetadata {
   object?: string;
   created?: number;
   owned_by?: string;
@@ -330,7 +331,6 @@ interface RemoteModel {
   name?: string;
   description?: string;
   context_length?: number | null; // max input tokens (null if unknown)
-  max_output_tokens?: number | null;
   architecture?: RemoteArchitecture;
   capabilities?: RemoteCapabilities;
   reasoning_efforts?: string[];
@@ -392,7 +392,7 @@ interface PiModel {
   promptCache?: { short: number };
   contextWindow: number;
   maxTokens: number;
-  compat: Record<string, unknown>;
+  compat: OpenAICompletionsCompat;
 }
 
 // 5 minutes, matching promptCaching.ttl "5m".
@@ -829,6 +829,7 @@ const SUFFIX_MEANING: Record<RoutingSuffix, string> = {
 // https://docs.nano-gpt.com/api-reference/miscellaneous/provider-selection
 interface ProviderRow {
   provider: string;
+  maxOutputTokens?: number;
   available?: boolean;
   quantization?: string;
   region?: { code?: string; label?: string };
@@ -875,13 +876,13 @@ async function fetchProviderPrice(modelId: string): Promise<ProviderDefaultPrice
   }
 }
 
-async function discoverProviders(modelId: string): Promise<ProviderDiscoveryResult> {
+async function discoverProviders(modelId: string, signal?: AbortSignal, send = fetch): Promise<ProviderDiscoveryResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(`${API_HOST}/api/models/${encodeURIComponent(modelId)}/providers`, {
+    const res = await send(`${API_HOST}/api/models/${encodeURIComponent(modelId)}/providers`, {
       headers: { Accept: "application/json" },
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
     if (!res.ok) {
       return { kind: "failed", reason: await responseError(res) };
@@ -956,7 +957,9 @@ let subscriptionOnly = false;
 let routingPrefs: Record<string, RoutingPref> = {};
 let serviceTiers: Partial<Record<string, ServiceTier>> = {};
 
-export default async function (pi: ExtensionAPI) {
+type ChatSdk = Pick<typeof import("@earendil-works/pi-ai/compat"), "envApiKeyAuth" | "openAICompletionsApi">;
+
+export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // Persisted prefs (billing mode, routing, and tiers) load before the provider
   // registration so the right base URL and catalogue are used from the start.
   const persisted = readPersistedConfig();
@@ -965,7 +968,7 @@ export default async function (pi: ExtensionAPI) {
   serviceTiers = persisted.serviceTiers ?? {};
 
   // Prefer the env var; fall back to the JSON file. Backfilling process.env keeps
-  // the provider's apiKey ("$NANO_GPT_API_KEY") resolving per request.
+  // the provider's env credential resolving per request.
   if (!process.env.NANO_GPT_API_KEY) {
     const fileKey = loadKeyFromFile();
     if (fileKey) process.env.NANO_GPT_API_KEY = fileKey;
@@ -1006,13 +1009,21 @@ export default async function (pi: ExtensionAPI) {
       catalogSource = "fallback";
       models = fallbackModels();
     }
-    pi.registerProvider(PROVIDER_ID, {
+    const { envApiKeyAuth, openAICompletionsApi } = chatSdk ?? await import("@earendil-works/pi-ai/compat");
+    const chatModels = models.map((m) => ({ ...m, api: "openai-completions" as const, provider: PROVIDER_ID, baseUrl: base }));
+    // Native registration keeps raw stream() and streamSimple() distinct. Only
+    // their HTTP transport is decorated; both use Pi's stock OpenAI adapter.
+    pi.registerProvider({
+      id: PROVIDER_ID,
       name: "Nano-GPT",
       baseUrl: base,
-      api: "openai-completions",
-      apiKey: "$NANO_GPT_API_KEY", // resolved per request
-      authHeader: true, // sends "Authorization: Bearer <key>"
-      models,
+      auth: { apiKey: envApiKeyAuth("Nano-GPT API key", ["NANO_GPT_API_KEY"]) },
+      getModels: () => chatModels,
+      ...withBudgetRecovery(openAICompletionsApi(), base, remote ?? [], async (id, pin, signal, send) => {
+        const result = await discoverProviders(id, signal, send);
+        if (result.kind !== "ok" || !result.discovery.supportsProviderSelection) return undefined;
+        return result.discovery.rows.find((r) => r.provider === pin && r.available !== false)?.maxOutputTokens;
+      }),
     });
     return models;
   };

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { chatSdk } from "../test-support/chat-sdk.mjs";
 
 function mockPi() {
   const commands = new Map();
@@ -15,7 +16,7 @@ function mockPi() {
     api: {
       registerTool() {},
       registerCommand(name, command) { commands.set(name, command); },
-      registerProvider(name, provider) { providers.push({ name, provider }); },
+      registerProvider(provider) { providers.push(provider); },
       on(name, handler) { hooks.set(name, handler); },
     },
   };
@@ -44,7 +45,7 @@ test("service tier switch changes the next request, persists per model, and comp
 
     const { default: loadExtension } = await import("../index.ts");
     const extension = mockPi();
-    await loadExtension(extension.api);
+    await loadExtension(extension.api, chatSdk);
     assert.equal(extension.providers.length, 1);
 
     const statuses = new Map();
@@ -87,7 +88,7 @@ test("service tier switch changes the next request, persists per model, and comp
 
     ctx.model = modelA;
     await extension.commands.get("nano-gpt-subscription").handler("on", ctx);
-    assert.equal(extension.providers.at(-1).provider.baseUrl, "https://nano-gpt.com/api/subscription/v1");
+    assert.equal(extension.providers.at(-1).baseUrl, "https://nano-gpt.com/api/subscription/v1");
     assert.deepEqual(request({ payload }, ctx), { ...payload, service_tier: "priority" });
     assert.equal(statuses.get("nano-gpt"), "nano-gpt · subscription · tier priority");
 
@@ -109,8 +110,8 @@ test("service tier switch changes the next request, persists per model, and comp
     });
 
     const reloaded = mockPi();
-    await loadExtension(reloaded.api);
-    assert.equal(reloaded.providers.at(-1).provider.baseUrl, "https://nano-gpt.com/api/subscription/v1");
+    await loadExtension(reloaded.api, chatSdk);
+    assert.equal(reloaded.providers.at(-1).baseUrl, "https://nano-gpt.com/api/subscription/v1");
     ctx.model = modelA;
     assert.deepEqual(reloaded.hooks.get("before_provider_request")({ payload }, ctx), {
       ...payload,

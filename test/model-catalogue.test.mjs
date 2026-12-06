@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { chatSdk } from "../test-support/chat-sdk.mjs";
 
 // The dedicated api.nano-gpt.com deployment returned HTTP 200 but lacked this
 // model while the documented nano-gpt.com endpoint already exposed it.
@@ -20,6 +21,8 @@ const mimo = {
     cacheWriteInputPer1kTokens: 0,
   },
 };
+
+const m4 = { id: "minimax/minimax-m4", context_length: 1_000_000, max_output_tokens: 524_288 };
 
 const haiku = {
   id: "anthropic/claude-haiku-5.5",
@@ -77,7 +80,7 @@ test("discovers new models on the canonical host and keeps billing and routing e
     }
     const data = url.pathname.includes("/subscription/")
       ? [mimo]
-      : [mimo, haiku, { id: "vendor/paid-only" }];
+      : [mimo, haiku, m4];
     return Response.json({ data });
   });
 
@@ -86,20 +89,20 @@ test("discovers new models on the canonical host and keeps billing and routing e
   const pi = {
     registerTool() {},
     registerCommand(name, command) { commands.set(name, command); },
-    registerProvider(name, provider) { providers.push({ name, provider }); },
+    registerProvider(provider) { providers.push(provider); },
     on() {},
   };
   const { default: loadExtension } = await import("../index.ts");
-  await loadExtension(pi);
+  await loadExtension(pi, chatSdk);
 
   assert.equal(providers.length, 1, "models are registered before the async factory completes");
   const initial = providers[0];
-  assert.equal(initial.name, "nano-gpt");
-  const model = initial.provider.models.find(({ id }) => id === mimo.id);
+  assert.equal(initial.id, "nano-gpt");
+  const model = initial.getModels().find(({ id }) => id === mimo.id);
   assert.ok(model, "MiMo V2.6 Pro must be discoverable without a curated entry");
-  assert.equal(initial.provider.baseUrl, "https://nano-gpt.com/api/v1");
-  assert.equal(initial.provider.apiKey, "$NANO_GPT_API_KEY");
-  assert.equal(initial.provider.authHeader, true);
+  assert.equal(model.baseUrl, "https://nano-gpt.com/api/v1");
+  assert.equal(model.provider, "nano-gpt");
+  assert.equal(model.api, "openai-completions");
   assert.equal(model.name, mimo.name);
   assert.equal(model.contextWindow, mimo.context_length);
   assert.equal(model.maxTokens, mimo.max_output_tokens);
@@ -111,7 +114,12 @@ test("discovers new models on the canonical host and keeps billing and routing e
   assert.deepEqual(model.cost, { input: 0.435, output: 0.87, cacheRead: 0.0036, cacheWrite: 0 });
   assert.equal(model.promptCache, undefined, "implicit-cache models are not declared with Claude's explicit TTL");
 
-  const claude = initial.provider.models.find(({ id }) => id === haiku.id);
+  assert.equal(
+    initial.getModels().find(({ id }) => id === m4.id).maxTokens, m4.max_output_tokens,
+    "a route rejection is not a lower model-wide ceiling",
+  );
+
+  const claude = initial.getModels().find(({ id }) => id === haiku.id);
   assert.ok(claude, "Claude models stay in the catalogue");
   assert.deepEqual(claude.promptCache, { short: 300 });
   assert.deepEqual(claude.cost, {
@@ -135,16 +143,16 @@ test("discovers new models on the canonical host and keeps billing and routing e
   };
   await commands.get("nano-gpt-provider").handler("", ctx);
   await commands.get("nano-gpt-subscription").handler("on", ctx);
-  assert.equal(providers.at(-1).provider.baseUrl, "https://nano-gpt.com/api/subscription/v1");
-  assert.deepEqual(providers.at(-1).provider.models.map(({ id }) => id), [mimo.id]);
+  assert.equal(providers.at(-1).baseUrl, "https://nano-gpt.com/api/subscription/v1");
+  assert.deepEqual(providers.at(-1).getModels().map(({ id }) => id), [mimo.id]);
 
   // Restarting/reloading preserves subscription-only discovery, not the paygo list.
-  await loadExtension(pi);
-  assert.equal(providers.at(-1).provider.baseUrl, "https://nano-gpt.com/api/subscription/v1");
-  assert.deepEqual(providers.at(-1).provider.models.map(({ id }) => id), [mimo.id]);
+  await loadExtension(pi, chatSdk);
+  assert.equal(providers.at(-1).baseUrl, "https://nano-gpt.com/api/subscription/v1");
+  assert.deepEqual(providers.at(-1).getModels().map(({ id }) => id), [mimo.id]);
   await commands.get("nano-gpt-subscription").handler("off", ctx);
-  assert.equal(providers.at(-1).provider.baseUrl, "https://nano-gpt.com/api/v1");
-  assert.equal(providers.at(-1).provider.models.length, 3);
+  assert.equal(providers.at(-1).baseUrl, "https://nano-gpt.com/api/v1");
+  assert.equal(providers.at(-1).getModels().length, 3);
   assert.deepEqual(requests, [
     "https://nano-gpt.com/api/v1/models?detailed=true",
     "https://nano-gpt.com/api/models/anthropic%2Fclaude-haiku-5.5/providers",

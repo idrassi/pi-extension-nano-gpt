@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { chatSdk } from "../test-support/chat-sdk.mjs";
 
 const ENV_KEY = "environment-inference-key";
 const STORED_KEY = "stored-inference-key";
@@ -84,7 +85,7 @@ async function setup(t, { envKey = ENV_KEY, runtimeKey = STORED_KEY, fileKey = F
   const entry = new URL("../index.ts", import.meta.url);
   entry.search = `zdr-test=${fixtureId++}`;
   const { default: load } = await import(entry.href);
-  await load(pi);
+  await load(pi, chatSdk);
   return {
     ctx, state, config, requests, notices, policies,
     command: (args) => commands.get("nano-gpt-zdr").handler(args, ctx),

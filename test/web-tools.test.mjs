@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { chatSdk } from "../test-support/chat-sdk.mjs";
 import { registerWebTools } from "../web-tools.ts";
 
 function setup(t, { apiKey = "test-key", subscriptionOnly = false, getApiKey } = {}) {
@@ -390,14 +391,14 @@ test("extension integration: file key, any selected model, live billing switch, 
   const pi = {
     registerTool(tool) { tools.set(tool.name, tool); },
     registerCommand(name, value) { commands.set(name, value); },
-    registerProvider(name, provider) {
-      assert.equal(name, "nano-gpt");
+    registerProvider(provider) {
+      assert.equal(provider.id, "nano-gpt");
       registeredProvider = provider;
     },
     on() {},
   };
   const { default: load } = await import("../index.ts");
-  await load(pi);
+  await load(pi, chatSdk);
   const ctx = {
     hasUI: false, model: { id: "other-model", provider: "another-provider" }, ui: { notify() {}, setStatus() {} },
     modelRegistry: {
@@ -428,7 +429,7 @@ test("extension integration: file key, any selected model, live billing switch, 
   await assertNewToolsBlocked(/subscription-only/);
   assert.equal(requests.length, before);
   assert.equal(JSON.parse(readFileSync(config, "utf8")).apiKey, "file-key");
-  await load(pi);
+  await load(pi, chatSdk);
   await assert.rejects(search(), /subscription-only/);
   await assertNewToolsBlocked(/subscription-only/);
   await commands.get("nano-gpt-subscription").handler("off", ctx);
@@ -439,7 +440,7 @@ test("extension integration: file key, any selected model, live billing switch, 
   // over the file key and management credentials.
   writeFileSync(config, JSON.stringify({ apiKey: "file-key", managementToken: "file-management-secret" }));
   process.env.NANO_GPT_API_KEY = expectedKey = "env-key";
-  await load(pi);
+  await load(pi, chatSdk);
   await search();
   const scrape = () => tools.get("nano_gpt_web_scrape").execute("id", { urls: ["https://example.com"] });
   await scrape();

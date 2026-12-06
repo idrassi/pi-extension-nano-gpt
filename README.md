@@ -25,6 +25,9 @@ at upstream list price — as a pi provider.
   If the fetch fails, a curated fallback list is used. A small `CURATED`
   overlay fills values the API omits, such as cache-write pricing for some
   models.
+- **Output budgets:** the model keeps its advertised output ceiling. If a
+  particular route rejects the requested budget, the extension negotiates a
+  smaller one for that request only (see [Route-specific output limits](#route-specific-output-limits)).
 - **Reasoning and thinking levels:** models with a `:thinking` id segment or an
   effort-controllable family (o-series) are flagged `reasoning: true`, and pi
   sends `reasoning_effort`. Each model's `reasoning_efforts` from the API becomes
@@ -69,7 +72,8 @@ repository, then copy the extension into a subdirectory:
 ```sh
 git clone https://github.com/idrassi/pi-extension-nano-gpt.git
 mkdir -p ~/.pi/agent/extensions/nano-gpt
-cp pi-extension-nano-gpt/index.ts pi-extension-nano-gpt/web-tools.ts \
+cp pi-extension-nano-gpt/index.ts pi-extension-nano-gpt/chat-budget.ts \
+  pi-extension-nano-gpt/web-tools.ts \
   pi-extension-nano-gpt/web-auth.ts pi-extension-nano-gpt/web-output.ts \
   pi-extension-nano-gpt/package.json ~/.pi/agent/extensions/nano-gpt/
 ```
@@ -528,6 +532,25 @@ Notes:
   `nano-gpt · auto · tier priority`. The entry refreshes on every change and
   clears when the active model is not from nano-gpt.
 
+## Route-specific output limits
+
+A model's maximum output and a [route's accepted request budget](https://docs.nano-gpt.com/api-reference/miscellaneous/provider-selection#output-limits)
+can differ. The first chat request sends pi's normal budget. Only a pre-stream
+HTTP 400 with `code: "unsupported_parameter"` naming an output-token field
+triggers recovery. The retry keeps the billing URL, provider pin or suffix,
+service tier, messages and tools; only the output budget changes.
+
+When available, the extension uses the matching route's published maximum
+(from the detailed catalogue or, for a pin, its provider discovery row).
+Without a smaller published maximum, it halves the rejected value.
+If even the smaller budget is rejected, a normal pi turn that requested the
+full catalogue default can omit it and let NanoGPT choose. Explicit limits
+and smaller context-clamped budgets are **never** dropped or increased. For
+those, the extension tries successively smaller values, up to three retries,
+then returns the server error. It does not probe for the largest accepted
+value, replay a started stream, or cache a limit across requests: automatic
+routing can select a different upstream on the very next turn.
+
 ## Use
 
 ```
@@ -573,7 +596,7 @@ npm run check   # runs node --test (Node.js 22.19.0+)
 ```
 
 Additional offline integration tests use an installed pi runtime's actual
-credential resolution, ZDR command integration, and argument validation. To enable them, point
+credential resolution, chat streaming, ZDR command integration, and argument validation. To enable them, point
 `PI_TEST_RUNTIME_DIR` at the `@earendil-works/pi-coding-agent` package directory:
 
 ```sh
@@ -586,11 +609,13 @@ billable API calls or verify NanoGPT's server-side spending enforcement.
 ## Files
 
 - `index.ts` — provider registration, preferences, commands, and hooks
+- `chat-budget.ts` — request-local recovery for rejected chat output budgets
 - `web-tools.ts` — standalone web tool schemas, validation, and API calls
 - `web-auth.ts` — request-time NanoGPT credential resolution through pi
 - `web-output.ts` — response complexity limits, bounded serialization, and best-effort artifacts
 - `package.json` — pi extension manifest and check script (no npm dependencies)
 - `test/model-catalogue.test.mjs` — canonical endpoint, discovery, and billing-mode regression test
+- `test/chat-budget*.test.mjs` — route-specific budgets, retry safeguards, and optional pi streaming integration
 - `test/service-tier.test.mjs` — runtime switch integration test
 - `test/web-tools.test.mjs` — web API contracts, billing guard, cancellation, output limits, and extension integration
 - `test/research-tools.test.mjs` — extraction, site map/crawl, YouTube transcript, and research API contracts and safeguards
