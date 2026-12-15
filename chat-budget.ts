@@ -5,6 +5,10 @@ const MAX_RETRIES = 3;
 const MAX_ERROR_BYTES = 16 * 1024;
 const positiveInteger = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 
+function smallerLimit(value: unknown, current: number): number | undefined {
+  return positiveInteger(value) && value < current ? value : undefined;
+}
+
 type BudgetField = (typeof FIELDS)[number];
 interface SamplingLimits {
   constraints?: Partial<Record<BudgetField, { maximum?: number }>>;
@@ -21,9 +25,9 @@ type PinnedLimit = (modelId: string, pin: string, signal: AbortSignal | undefine
 
 // Inspect only a small pre-stream validation response. On a non-match the SDK
 // must still be able to read the original body and report the original error.
-async function isBudgetRejection(res: Response): Promise<boolean> {
+async function readBudgetRejection(res: Response): Promise<{ maximum?: number } | undefined> {
   if (res.status !== 400 || res.redirected || !res.body || res.bodyUsed || res.body.locked ||
-      Number(res.headers.get("content-length")) > MAX_ERROR_BYTES) return false;
+      Number(res.headers.get("content-length")) > MAX_ERROR_BYTES) return;
   const reader = res.clone().body!.getReader();
   try {
     const decoder = new TextDecoder();
@@ -35,14 +39,22 @@ async function isBudgetRejection(res: Response): Promise<boolean> {
       size += value.byteLength;
       if (size > MAX_ERROR_BYTES) {
         void reader.cancel().catch(() => {}); // don't wait for the untouched tee branch
-        return false;
+        return;
       }
       text += decoder.decode(value, { stream: true });
     }
-    const error = JSON.parse(text + decoder.decode())?.error;
-    return error?.code === "unsupported_parameter" && FIELDS.includes(error.param);
+    const payload = JSON.parse(text + decoder.decode());
+    const error = payload?.error ?? payload;
+    if (!FIELDS.includes(error?.param) ||
+        (error.code !== "unsupported_parameter" && error.code !== "model_parameter_incompatible")) return;
+
+    // The code and parameter authorize recovery. The message is only a hint
+    // about this route's current ceiling, never a reason to replay on its own.
+    const match = typeof error.message === "string" &&
+      /\bat most\s+(\d+|\d{1,3}(?:,\d{3})+)\s+output\s+tokens?\b/i.exec(error.message);
+    return match ? { maximum: Number(match[1].replaceAll(",", "")) } : {};
   } catch {
-    return false;
+    return;
   } finally {
     reader.releaseLock();
   }
@@ -67,7 +79,9 @@ export function withBudgetRecovery(
       // Don't clone a successful stream or parse a potentially large prompt on
       // an unrelated failure. Only the SDK's replayable URL + JSON POST qualifies.
       if (res.status !== 400 || String(input) !== `${baseUrl}/chat/completions` || retries >= MAX_RETRIES ||
-          init?.method?.toUpperCase() !== "POST" || typeof init.body !== "string" || !(await isBudgetRejection(res))) return res;
+          init?.method?.toUpperCase() !== "POST" || typeof init.body !== "string") return res;
+      let rejection = await readBudgetRejection(res);
+      if (!rejection) return res;
       const signal = init.signal && options?.signal && init.signal !== options.signal
         ? AbortSignal.any([init.signal, options.signal]) : init.signal ?? options?.signal;
       let body: Record<string, unknown>;
@@ -90,24 +104,25 @@ export function withBudgetRecovery(
       const headers = new Headers(init.headers);
       headers.delete("content-length"); // the SDK supplied a serialized JSON body; its size changes
       let current = initial;
-      do {
+      while (rejection) {
         signal?.throwIfAborted();
-        let next = Math.floor(current / 2);
-        if (retries === 0) {
+        let next = smallerLimit(rejection.maximum, current);
+        if (next === undefined && retries === 0) {
           const pin = headers.get("x-provider") ?? (typeof body.provider === "string" ? body.provider : undefined);
           const sampling = row?.sampling_parameters;
           const limits = pin
             ? (Array.isArray(sampling?.providers) ? sampling.providers.find((p) => p?.provider === pin) : undefined)
             : (!body.provider && sampling?.scope === "automatic_routes" ? sampling : undefined);
-          let declared = limits?.constraints?.[field]?.maximum ?? limits?.constraints?.max_tokens?.maximum;
-          if (pin && !(positiveInteger(declared) && declared < current)) {
-            declared = await pinnedLimit(catalogueId, pin, signal, send);
-          }
-          if (positiveInteger(declared) && declared < current) next = declared;
+          next = smallerLimit(limits?.constraints?.[field]?.maximum ?? limits?.constraints?.max_tokens?.maximum, current);
+          if (pin && next === undefined) next = smallerLimit(await pinnedLimit(catalogueId, pin, signal, send), current);
         }
-        if (routeDefaultAllowed && (retries > 0 || next < 1)) delete body[field];
-        else if (next >= 1) body[field] = next;
-        else return res;
+        if (next === undefined && routeDefaultAllowed && (retries > 0 || current === 1)) {
+          delete body[field];
+        } else {
+          next ??= Math.floor(current / 2);
+          if (next < 1) return res;
+          body[field] = next;
+        }
 
         retries++;
         // The SDK only sees the response we return; expose each swallowed 400
@@ -116,9 +131,10 @@ export function withBudgetRecovery(
         await options?.onResponse?.({ status: res.status, headers: Object.fromEntries(res.headers) }, model);
         signal?.throwIfAborted();
         res = await send(input, { ...init, headers, signal, body: JSON.stringify(body) });
-        if (!Object.hasOwn(body, field)) break; // there is no longer a budget to negotiate
+        if (next === undefined || retries >= MAX_RETRIES) break;
         current = next;
-      } while (retries < MAX_RETRIES && await isBudgetRejection(res));
+        rejection = await readBudgetRejection(res);
+      }
       return res;
     };
   }

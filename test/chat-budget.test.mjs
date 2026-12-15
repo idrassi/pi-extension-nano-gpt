@@ -57,6 +57,63 @@ test("a rejected pin uses its own declared maximum; another route keeps the full
   assert.deepEqual(statuses, [400], "report only the swallowed response; Pi handles the final one");
 });
 
+test("a pinned model's reported output limit wins over stale metadata without a discovery request", async () => {
+  const m = { id: "vendor/model-v4.1-1214:thinking", maxTokens: 131_072 };
+  const chat = withBudgetRecovery(api, base, [{
+    id: m.id, max_output_tokens: m.maxTokens,
+    sampling_parameters: { providers: [{ provider: "small", constraints: { max_tokens: { maximum: 90_000 } } }] },
+  }], notPinned);
+  for (const [pin, field, limit, wrapped] of [
+    ["small", "max_completion_tokens", 64_000, false],
+    ["other", "max_output_tokens", 3_717, true],
+  ]) {
+    const body = { model: m.id, messages: payload.messages, stream: true, reasoning_effort: "high", [field]: m.maxTokens };
+    const error = {
+      message: `Provider ${pin} cannot serve this request for model ${m.id}: it supports at most ${limit} output tokens. Change the request or pin another provider.`,
+      type: "invalid_request_error", code: "model_parameter_incompatible", param: "max_tokens",
+    };
+    const sent = [];
+    const send = chat.streamSimple(m, {}, { fetch: async (_url, init) => {
+      assert.equal(new Headers(init.headers).get("x-provider"), pin);
+      sent.push(JSON.parse(init.body));
+      return sent.length === 1 ? Response.json(wrapped ? { error } : error, { status: 400 }) : new Response("OK");
+    } });
+    assert.equal((await post(send, body, base, { headers: { "X-Provider": pin } })).status, 200);
+    assert.deepEqual(sent, [body, { ...body, [field]: limit }]);
+  }
+});
+
+test("incompatible budgets can use metadata first and a more precise limit from a second rejection", async () => {
+  const chat = provider({ scope: "automatic_routes", constraints: { max_tokens: { maximum: 8_000 } } });
+  const budgets = [];
+  const send = chat.streamSimple(model, {}, { fetch: async (_url, init) => {
+    budgets.push(JSON.parse(init.body).max_completion_tokens);
+    if (budgets.length === 1) return rejection("max_output_tokens", "model_parameter_incompatible");
+    if (budgets.length === 2) return Response.json({
+      code: "model_parameter_incompatible", param: "max_completion_tokens", message: "Supports at most 1,456 output tokens.",
+    }, { status: 400 });
+    return new Response("OK");
+  } });
+  assert.equal((await post(send)).status, 200);
+  assert.deepEqual(budgets, [10_001, 8_000, 1_456]);
+});
+
+test("unusable hints cannot raise, repeat or drop an explicit budget, or bypass the retry bound", async () => {
+  const hints = ["0", "50", "99999", "4"];
+  const budgets = [];
+  const send = provider().streamSimple(model, {}, { maxTokens: 100, fetch: async (_url, init) => {
+    const hint = hints[budgets.length];
+    budgets.push(JSON.parse(init.body).max_tokens);
+    return Response.json({
+      code: "model_parameter_incompatible", param: "max_tokens", message: `Supports at most ${hint} output tokens.`,
+    }, { status: 400 });
+  } });
+  const res = await post(send, { model: id, max_tokens: 100 });
+  assert.deepEqual(budgets, [100, 50, 25, 12]);
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).message, "Supports at most 4 output tokens.");
+});
+
 test("automatic routes use the auto declaration, not another provider's limit", async () => {
   const chat = provider({ scope: "automatic_routes", constraints: { max_tokens: { maximum: 6_161 } },
     providers: [{ provider: "small", constraints: { max_tokens: { maximum: 777 } } }],
@@ -115,6 +172,8 @@ test("unrelated errors, begun streams and ambiguous requests pass through unchan
   const big = JSON.stringify({ error: { code: "unsupported_parameter", param: "max_tokens", padding: "x".repeat(20_000) } });
   for (const [response, body = payload, endpoint = base] of [
     [rejection("temperature")], [rejection("max_tokens", "context_length_exceeded")],
+    [rejection("reasoning_effort", "model_parameter_incompatible")], [rejection("max_tokens", "model_parameter_incompatible", 429)],
+    [Response.json({ message: "Supports at most 123 output tokens.", param: "max_tokens" }, { status: 400 })],
     [rejection("max_tokens", "unsupported_parameter", 429)], [rejection("max_tokens", "unsupported_parameter", 503)],
     [new Response('400: unsupported_parameter for max_tokens', { status: 400 })],
     [new Response(big, { status: 400 })], [new Response('data: {"error":{"code":"unsupported_parameter","param":"max_tokens"}}\n\n')],

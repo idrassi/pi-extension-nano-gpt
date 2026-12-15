@@ -45,7 +45,7 @@ test("Pi ModelRuntime: native NanoGPT chat preserves valid budgets and replays a
     assert.equal(req.url, chat, "unexpected HTTP endpoint");
     const payload = JSON.parse(body);
     if (req.headers.get("X-Provider") === "pinned" && budgetFields.some((field) => payload[field] > pinLimit)) {
-      return Response.json({ error: { type: "invalid_request_error", code: "unsupported_parameter", param: "max_tokens" } }, { status: 400 });
+      return Response.json({ error: { type: "invalid_request_error", code: "model_parameter_incompatible", param: "max_tokens" } }, { status: 400 });
     }
     return success();
   });

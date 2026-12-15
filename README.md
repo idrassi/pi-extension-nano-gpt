@@ -535,14 +535,18 @@ Notes:
 ## Route-specific output limits
 
 A model's maximum output and a [route's accepted request budget](https://docs.nano-gpt.com/api-reference/miscellaneous/provider-selection#output-limits)
-can differ. The first chat request sends pi's normal budget. Only a pre-stream
-HTTP 400 with `code: "unsupported_parameter"` naming an output-token field
+can differ. Each request starts with pi's normal budget. Only a pre-stream
+HTTP 400 with code `unsupported_parameter` or `model_parameter_incompatible`
+and a `param` of `max_tokens`, `max_completion_tokens`, or `max_output_tokens`
 triggers recovery. The retry keeps the billing URL, provider pin or suffix,
 service tier, messages and tools; only the output budget changes.
 
-When available, the extension uses the matching route's published maximum
-(from the detailed catalogue or, for a pin, its provider discovery row).
-Without a smaller published maximum, it halves the rejected value.
+If NanoGPT reports a smaller ceiling (for example, “at most 64000 output
+tokens”), the extension retries with that exact limit. Otherwise it checks
+the matching route's published maximum in the detailed catalogue or, for a
+pin, its provider discovery row. Without a smaller limit it halves the
+rejected value.
+
 If even the smaller budget is rejected, a normal pi turn that requested the
 full catalogue default can omit it and let NanoGPT choose. Explicit limits
 and smaller context-clamped budgets are **never** dropped or increased. For
