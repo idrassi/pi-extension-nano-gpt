@@ -6,14 +6,16 @@
  * pi provider. Nano-GPT bills text models at upstream list price with no markup.
  *
  * API surface (https://nano-gpt.com/api):
- *   - Base URL:        https://nano-gpt.com/api/v1 (documented canonical host)
+ *   - Base URLs:       https://api.nano-gpt.com/api/v1 and https://nano-gpt.com/api/v1.
+ *                      apiHost in nano-gpt.json can restrict discovery and use to one.
  *   - Chat Completions: POST /chat/completions  (OpenAI-compatible, streaming)
  *   - Models list:      GET  /models            (public, no auth)
  *   - Auth:             "Authorization: Bearer <key>"
  *
- * Model catalogue is fetched from GET /models?detailed=true at startup so it
- * stays current. The detailed endpoint returns each model's context_length,
- * max_output_tokens, pricing, and capabilities directly
+ * By default GET /models?detailed=true is fetched from both API hosts
+ * at startup and merged (one entry per id), so it stays current while NanoGPT
+ * rolls models out one host at a time. The detailed endpoint returns each
+ * model's context_length, max_output_tokens, pricing, and capabilities directly
  * (https://docs.nano-gpt.com/api-reference/endpoint/models), so those are taken
  * from the API as the authoritative source. A curated overlay (CURATED below)
  * acts as a fallback if the API lacks a value for a model (it historically
@@ -45,12 +47,10 @@
  * runtime credentials take precedence; web tools and ZDR commands resolve that
  * same live NanoGPT credential, independently of the active model provider.
  *
- * Billing modes: /nano-gpt-subscription toggles between the standard
- * pay-as-you-go base (/api/v1, the default) and subscription-only
- * (/api/subscription/v1), which routes only subscription-included models and
- * bills their token quotas instead of the prepaid balance — it can never spend
- * the balance. The choice persists in nano-gpt.json ("subscriptionOnly") and
- * re-registers the provider immediately (no /reload needed).
+ * /nano-gpt-subscription selects the subscription catalogue and blocks paid
+ * web tools. Neither chat URL enforces a spending limit. Only a key set to
+ * "Subscription only" on NanoGPT prevents charges to the balance. The local
+ * choice persists in nano-gpt.json and takes effect without /reload.
  *
  * Zero Data Retention: /nano-gpt-zdr reads and switches the active inference
  * API key's server-side ZDR routing policy. NanoGPT exposes this as the
@@ -101,33 +101,30 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
 import { withBudgetRecovery, type BudgetMetadata } from "./chat-budget.ts";
+import {
+  ApiHosts, baseUrlFor, NANO_BASE_URLS, WEBSITE_HOST,
+  type ApiHost, type HostCatalogue, type HostDiscovery, type HostMode,
+} from "./api-hosts.ts";
 import { registerWebTools } from "./web-tools.ts";
 import { resolveWebApiKey } from "./web-auth.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-// Use the documented canonical host for discovery and inference together.
-// The api.nano-gpt.com deployment can lag behind while still returning HTTP 200
-// (e.g. its catalogue omitted MiMo V2.6), so it is not an equivalent alias.
-// Two base paths select the billing mode:
-//   - pay-as-you-go (default): /api/v1 — every visible model, prepaid-balance
-//     billing at list price; provider routing overrides apply.
-//   - subscription-only: /api/subscription/v1 — only models included in an
-//     active NanoGPT subscription, billed against its token quotas, never the
-//     prepaid balance; provider routing does not apply.
-// (Docs: swap /api/v1 for /api/subscription/v1 — see chat-completion reference.)
-const API_HOST = "https://nano-gpt.com";
-const CONTROL_HOST = "https://nano-gpt.com";
-const PAYGO_BASE_URL = `${API_HOST}/api/v1`;
-const SUBSCRIPTION_BASE_URL = `${API_HOST}/api/subscription/v1`;
-const CURRENT_KEY_USAGE_URL = `${CONTROL_HOST}/api/v1/usage`;
-const MANAGEMENT_BASE_URL = `${CONTROL_HOST}/api/management/v1`;
-const baseUrlFor = (subscriptionOnly: boolean) =>
-  subscriptionOnly ? SUBSCRIPTION_BASE_URL : PAYGO_BASE_URL;
+// The API paths select different catalogues, NOT different billing guarantees.
+// Only the key's server-side "Subscription only" setting prohibits balance use.
+const SUBSCRIPTION_NOTICE = 'Only an API key set to "Subscription only" on NanoGPT prevents balance charges.';
+// The Management API is website-only. Keep the authenticated key-ID lookup
+// there too, independent of the inference/web host preference.
+const CURRENT_KEY_USAGE_URL = `${WEBSITE_HOST}/api/v1/usage`;
+const MANAGEMENT_BASE_URL = `${WEBSITE_HOST}/api/management/v1`;
 const PROVIDER_ID = "nano-gpt";
+// With a models.json overlay, Pi dispatches to the built-in API when the
+// native provider lists no model of that API. A private dispatch ID prevents
+// a stale model bypassing our guard when the new catalogue is empty.
+const CHAT_API = "nano-gpt-completions";
 // Footer status-bar key for the routing indicator (bottom of the TUI).
 const STATUS_KEY = "nano-gpt";
 
@@ -135,8 +132,7 @@ const STATUS_KEY = "nano-gpt";
 const CONFIG_DIR = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 const KEY_FILE = join(CONFIG_DIR, "nano-gpt.json");
 
-// Per-request model-catalogue fetch budget. Startup must not hang if the network
-// is slow; a stale/curated fallback keeps the provider usable.
+// Control-plane and provider metadata timeouts (catalogue budgets are in api-hosts.ts).
 const FETCH_TIMEOUT_MS = 15_000;
 
 // Fallbacks used only when both the API and the curated overlay omit a value.
@@ -327,6 +323,7 @@ interface RemoteModel extends BudgetMetadata {
   object?: string;
   created?: number;
   owned_by?: string;
+  available?: boolean; // false marks a paused entry; the docs say to exclude these
   // Enhanced (detailed=true) fields — all optional.
   name?: string;
   description?: string;
@@ -341,27 +338,62 @@ interface RemoteModel extends BudgetMetadata {
   category?: string;
 }
 
-async function fetchRemoteModels(baseUrl: string): Promise<RemoteModel[] | undefined> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    // detailed=true returns context_length, max_output_tokens, pricing, and
-    // capabilities per model. Auth is optional; without it we get upstream list
-    // price, which matches pay-as-you-go API billing.
-    const res = await fetch(`${baseUrl}/models?detailed=true`, {
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!res.ok) return undefined;
-    const payload = (await res.json()) as { data?: RemoteModel[] };
-    const data = payload.data;
-    if (!Array.isArray(data) || data.length === 0) return undefined;
-    return data.filter((m) => typeof m?.id === "string");
-  } catch {
-    return undefined; // network/timeout/abort → fall back to curated ids
-  } finally {
-    clearTimeout(timer);
+// Ignore a malformed row before it can displace a usable copy from the other
+// host. Validate the fields consumed by model construction, not unknown extras.
+function isRemoteModel(value: unknown): value is RemoteModel {
+  if (!value || typeof value !== "object") return false;
+  const m = value as RemoteModel;
+  const strings = (v: unknown) => v == null || (Array.isArray(v) && v.every((s) => typeof s === "string"));
+  const limit = (n?: number | null) => n == null || (Number.isSafeInteger(n) && n > 0);
+  const p = m.pricing;
+  return typeof m.id === "string" && !!m.id.trim() &&
+    (m.available === undefined || typeof m.available === "boolean") &&
+    (m.name == null || typeof m.name === "string") &&
+    limit(m.context_length) && limit(m.max_output_tokens) &&
+    strings(m.reasoning_efforts) && strings(m.architecture?.input_modalities) && strings(m.providers) &&
+    (p == null || (typeof p === "object" && !Array.isArray(p) &&
+      [p.prompt, p.completion, p.cacheReadInputPer1kTokens, p.cacheWriteInputPer1kTokens]
+        .every((n) => n == null || (Number.isFinite(n) && n >= 0))));
+}
+
+// Keep the other host's record too: a pin can change the serving host and
+// therefore its limits and prices without a catalogue refetch.
+interface ServedModel {
+  remote: RemoteModel;
+  host: ApiHost;
+  providerIds?: string[];
+  price?: ProviderDefaultPrice;
+}
+
+interface Catalogue extends HostDiscovery<RemoteModel> {
+  subscription: boolean;
+  candidates: Map<string, ServedModel[]>;
+}
+
+function mergeCatalogues(catalogues: readonly HostCatalogue<RemoteModel>[]): Map<string, ServedModel[]> {
+  const byId = new Map<string, ServedModel[]>();
+  for (const { host, models } of catalogues) {
+    for (const remote of models) {
+      if (remote.available === false) continue;
+      const entries = byId.get(remote.id) ?? [];
+      if (entries.some((entry) => entry.host === host)) continue;
+      entries.push({ remote, host, providerIds: remote.providers });
+      byId.set(remote.id, entries);
+    }
   }
+  return new Map([...byId].sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function describeCatalogue(catalogue: Catalogue, merged: readonly ServedModel[]): string {
+  const { sources, preferred, detail, subscription } = catalogue;
+  if (!sources.length) {
+    const policy = subscription ? "subscription catalogue unavailable; inference blocked until /reload"
+      : `fallback catalogue via ${new URL(preferred).host}`;
+    return `${policy}: ${detail}`;
+  }
+  const elsewhere = merged.filter((m) => m.host !== preferred);
+  const via = [...new Set(elsewhere.map((m) => new URL(m.host).host))];
+  return `${merged.length} models from ${detail}${via.length ? `; ${elsewhere.length} served via ${via.join(", ")}` : ""}`;
 }
 
 function prettyName(id: string, remoteName?: string, curated?: Curated): string {
@@ -488,11 +520,6 @@ function buildModel(remote: RemoteModel, providerPrice?: ProviderDefaultPrice): 
   };
 }
 
-// Fallback catalogue used only if the public /models endpoint is unreachable.
-function fallbackModels(): PiModel[] {
-  return CURATED_BASES.map((base) => buildModel({ id: base }));
-}
-
 // ---- Overflow normalization ------------------------------------------------
 // pi auto-compacts + retries only when errorMessage matches known overflow
 // patterns. Nano-GPT forwards upstream backend errors in its own wrapper;
@@ -557,6 +584,7 @@ function isServiceTier(value: unknown): value is ServiceTier {
 }
 
 interface PersistedConfig {
+  apiHost?: HostMode;
   subscriptionOnly?: boolean;
   routing?: Record<string, RoutingPref>; // keyed by model id
   serviceTiers?: Record<string, ServiceTier>; // keyed by exact model id
@@ -602,6 +630,12 @@ function readPersistedConfig(): PersistedConfig {
   const obj = readRawConfig();
   if (!obj) return {};
   const cfg: PersistedConfig = {};
+  if (obj.apiHost !== undefined) {
+    if (obj.apiHost !== "auto" && obj.apiHost !== "direct" && obj.apiHost !== "website") {
+      throw new Error('[nano-gpt] apiHost must be "auto", "direct" or "website" in nano-gpt.json.');
+    }
+    cfg.apiHost = obj.apiHost;
+  }
   if (typeof obj.subscriptionOnly === "boolean") cfg.subscriptionOnly = obj.subscriptionOnly;
   if (obj.routing && typeof obj.routing === "object") {
     const routing: Record<string, RoutingPref> = {};
@@ -844,6 +878,7 @@ interface ProviderRow {
 interface ProviderDiscovery {
   supportsProviderSelection: boolean;
   rows: ProviderRow[];
+  defaultPrice?: ProviderDefaultPrice;
 }
 
 // A discovery attempt either parsed into a ProviderDiscovery or failed for a
@@ -854,33 +889,16 @@ type ProviderDiscoveryResult =
   | { kind: "ok"; discovery: ProviderDiscovery }
   | { kind: "failed"; reason: string };
 
-// Long-context rates are not on /models?detailed=true. One discovery call per
-// Claude id is bounded; a failure leaves the base rates in place rather than
-// blocking catalogue registration. The endpoint is public and not under /api/v1.
-async function fetchProviderPrice(modelId: string): Promise<ProviderDefaultPrice | undefined> {
+// The same public endpoint reports route limits, selectable providers and
+// Claude long-context rates. Ask the host whose record we are using.
+async function discoverProviders(
+  modelId: string, host: ApiHost, signal?: AbortSignal, send = fetch,
+): Promise<ProviderDiscoveryResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(`${API_HOST}/api/models/${encodeURIComponent(modelId)}/providers`, {
-      headers: { Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!res.ok) return undefined;
-    const payload = (await res.json()) as { defaultPrice?: ProviderDefaultPrice };
-    const price = payload.defaultPrice;
-    return price && typeof price === "object" ? price : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function discoverProviders(modelId: string, signal?: AbortSignal, send = fetch): Promise<ProviderDiscoveryResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await send(`${API_HOST}/api/models/${encodeURIComponent(modelId)}/providers`, {
+    const res = await send(`${host}/api/models/${encodeURIComponent(modelId)}/providers`, {
+      redirect: "error",
       headers: { Accept: "application/json" },
       signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
@@ -890,6 +908,7 @@ async function discoverProviders(modelId: string, signal?: AbortSignal, send = f
     const payload = (await res.json()) as {
       supportsProviderSelection?: boolean;
       providers?: unknown;
+      defaultPrice?: ProviderDefaultPrice;
     };
     if (!payload || typeof payload !== "object") {
       return { kind: "failed", reason: "unexpected provider discovery response shape" };
@@ -901,7 +920,10 @@ async function discoverProviders(modelId: string, signal?: AbortSignal, send = f
       : [];
     return {
       kind: "ok",
-      discovery: { supportsProviderSelection: payload.supportsProviderSelection === true, rows },
+      discovery: {
+        supportsProviderSelection: payload.supportsProviderSelection === true,
+        rows, defaultPrice: payload.defaultPrice,
+      },
     };
   } catch (error) {
     const reason =
@@ -914,6 +936,12 @@ async function discoverProviders(modelId: string, signal?: AbortSignal, send = f
   } finally {
     clearTimeout(timer);
   }
+}
+
+function availableProviders(result: ProviderDiscoveryResult): ProviderRow[] {
+  return result.kind === "ok" && result.discovery.supportsProviderSelection
+    ? result.discovery.rows.filter((row) => row.available !== false)
+    : [];
 }
 
 function providerPricePer1k(row: ProviderRow): number {
@@ -950,22 +978,16 @@ function providerRowLabel(row: ProviderRow): string {
   return `${row.provider} · ${providerPrivacyLabel(row)}${price}${quant}${region}`;
 }
 
-let keyMissing = false;
-let catalogSource: "fetched" | "fallback" = "fallback";
-// In-memory mirror of the persisted prefs; commands keep both in sync.
-let subscriptionOnly = false;
-let routingPrefs: Record<string, RoutingPref> = {};
-let serviceTiers: Partial<Record<string, ServiceTier>> = {};
-
-type ChatSdk = Pick<typeof import("@earendil-works/pi-ai/compat"), "envApiKeyAuth" | "openAICompletionsApi">;
+type ChatSdk = Pick<typeof import("@earendil-works/pi-ai/compat"), "envApiKeyAuth" | "openAICompletionsApi" | "lazyStream">;
 
 export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // Persisted prefs (billing mode, routing, and tiers) load before the provider
   // registration so the right base URL and catalogue are used from the start.
   const persisted = readPersistedConfig();
-  subscriptionOnly = persisted.subscriptionOnly === true;
-  routingPrefs = persisted.routing ?? {};
-  serviceTiers = persisted.serviceTiers ?? {};
+  const hosts = new ApiHosts(persisted.apiHost);
+  let subscriptionOnly = persisted.subscriptionOnly === true;
+  let routingPrefs = persisted.routing ?? {};
+  let serviceTiers: Partial<Record<string, ServiceTier>> = persisted.serviceTiers ?? {};
 
   // Prefer the env var; fall back to the JSON file. Backfilling process.env keeps
   // the provider's env credential resolving per request.
@@ -975,66 +997,144 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   }
 
   const apiKey = process.env.NANO_GPT_API_KEY;
-  keyMissing = !apiKey || isPlaceholderKey(apiKey);
+  const keyMissing = !apiKey || isPlaceholderKey(apiKey);
   if (keyMissing) {
     console.error(`[nano-gpt] no NANO_GPT_API_KEY env var and no key in ${KEY_FILE}`);
   }
 
-  // Register (or re-register) the provider for the current billing mode.
-  // During the factory this queues a normal startup registration; when called
-  // later from a command handler it takes effect immediately — no /reload.
-  const registerProviderForMode = async (): Promise<PiModel[]> => {
-    const base = baseUrlFor(subscriptionOnly);
-    const remote = await fetchRemoteModels(base);
-    let models: PiModel[];
-    if (remote && remote.length) {
-      catalogSource = "fetched";
-      // De-dup by id, keep deterministic order (case-insensitive by id).
-      const seen = new Set<string>();
-      const unique = remote
-        .slice()
-        .sort((a, b) => a.id.localeCompare(b.id))
-        .filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)));
-      // Only Claude ids have the long-context rates this lookup exists for,
-      // and only their requests opt into explicit caching below.
-      const providerPrices = new Map<string, ProviderDefaultPrice>();
-      await Promise.all(
-        unique.filter((m) => isClaudeModel(m.id)).map(async (m) => {
-          const price = await fetchProviderPrice(m.id);
-          if (price) providerPrices.set(m.id, price);
-        }),
-      );
-      models = unique.map((m) => buildModel(m, providerPrices.get(m.id)));
-    } else {
-      catalogSource = "fallback";
-      models = fallbackModels();
+  // Pi can keep old model objects in a session's --models scope even after a
+  // provider is replaced. Only the current registration may start a request.
+  const sdk = keyMissing ? undefined : chatSdk ?? await import("@earendil-works/pi-ai/compat");
+  // Pi preserves the cost object when applying models.json overrides unless
+  // the user specifies their own rates. Track catalogue rates across refreshes
+  // without retaining old registrations or overwriting such custom pricing.
+  const catalogueRates = new WeakSet<Model<Api>["cost"]>();
+  let generation = 0;
+  let active: { catalogue: Catalogue; detail: string; blocked: Set<string>; warning: boolean } | undefined;
+
+  // Re-select from cached host records when a pin changes. Each provider owns
+  // its own route and budget maps, including while a rejection is in flight.
+  function publish(catalogue: Catalogue) {
+    if (!sdk) return;
+    const { subscription, sources, candidates } = catalogue;
+    const selected = new Map<string, ServedModel>();
+    const blocked = new Set<string>();
+    for (const [id, choices] of candidates) {
+      const pin = subscription ? undefined : routingPrefs[id]?.provider;
+      const pinned = pin ? choices.find((choice) => choice.providerIds?.includes(pin)) : undefined;
+      // Keep the model selectable so the pin can be changed or cleared, but
+      // never silently send its traffic to an unverified provider.
+      if (pin && !pinned) blocked.add(id);
+      selected.set(id, pinned ?? choices[0]);
     }
-    const { envApiKeyAuth, openAICompletionsApi } = chatSdk ?? await import("@earendil-works/pi-ai/compat");
-    const chatModels = models.map((m) => ({ ...m, api: "openai-completions" as const, provider: PROVIDER_ID, baseUrl: base }));
-    // Native registration keeps raw stream() and streamSimple() distinct. Only
-    // their HTTP transport is decorated; both use Pi's stock OpenAI adapter.
+    const routes = [...selected.values()];
+    const detail = describeCatalogue(catalogue, routes);
+    const registration = { catalogue, detail, blocked, warning: !sources.length || !candidates.size };
+    const base = baseUrlFor(catalogue.preferred, subscription);
+    const chatModels = routes.map(({ remote, host, price }) => ({
+      ...buildModel(remote, price),
+      api: CHAT_API,
+      provider: PROVIDER_ID,
+      baseUrl: baseUrlFor(host, subscription),
+    }));
+    for (const model of chatModels) catalogueRates.add(model.cost);
+    const byId = new Map(chatModels.map((model) => [model.id, model]));
+    const assertCurrent = () => {
+      if (active !== registration) throw new Error("[nano-gpt] Catalogue changed or refreshing; retry after the refresh.");
+    };
+    const currentModel = (model: Model<Api>): Model<Api> => {
+      assertCurrent();
+      const current = byId.get(model.id);
+      if (!current) {
+        throw new Error(`[nano-gpt] ${model.id} is not in the current catalogue. Select another model with /model.`);
+      }
+      if (blocked.has(model.id)) {
+        throw new Error(`[nano-gpt] Cannot verify the saved provider for ${model.id}. ` +
+          "Choose another with /nano-gpt-provider or clear it with /nano-gpt-provider off.");
+      }
+      // Keep the actual adapter and transcript API unchanged, including for
+      // thinking blocks and tool calls in sessions created before this guard.
+      if (!NANO_BASE_URLS.has(model.baseUrl)) {
+        throw new Error("[nano-gpt] Custom base URL conflicts with the current NanoGPT route. Check models.json.");
+      }
+      // A refresh can lower limits or change rates even on the same URL.
+      // Keep user overrides and never raise an existing lower cap.
+      const sameRoute = model.baseUrl === current.baseUrl;
+      return {
+        ...model, ...(!sameRoute && current), api: "openai-completions",
+        cost: sameRoute && !catalogueRates.has(model.cost) ? model.cost : current.cost,
+        contextWindow: Math.min(model.contextWindow, current.contextWindow),
+        maxTokens: Math.min(model.maxTokens, current.maxTokens),
+      };
+    };
+    const chat = withBudgetRecovery(
+      sdk.openAICompletionsApi(), [...new Set(chatModels.map((m) => m.baseUrl))], routes.map((m) => m.remote),
+      async (id, pin, signal, send) => {
+        const route = selected.get(id);
+        if (!route) return undefined;
+        const result = await discoverProviders(id, route.host, signal, send);
+        return availableProviders(result).find((r) => r.provider === pin)?.maxOutputTokens;
+      },
+      {
+        assertCurrent, lazyStream: sdk.lazyStream,
+        invalidate() { if (active === registration) hosts.invalidate(); },
+      },
+    );
     pi.registerProvider({
       id: PROVIDER_ID,
       name: "Nano-GPT",
       baseUrl: base,
-      auth: { apiKey: envApiKeyAuth("Nano-GPT API key", ["NANO_GPT_API_KEY"]) },
+      auth: { apiKey: sdk.envApiKeyAuth("Nano-GPT API key", ["NANO_GPT_API_KEY"]) },
       getModels: () => chatModels,
-      ...withBudgetRecovery(openAICompletionsApi(), base, remote ?? [], async (id, pin, signal, send) => {
-        const result = await discoverProviders(id, signal, send);
-        if (result.kind !== "ok" || !result.discovery.supportsProviderSelection) return undefined;
-        return result.discovery.rows.find((r) => r.provider === pin && r.available !== false)?.maxOutputTokens;
-      }),
+      stream: (m, ctx, opts) => chat.stream(currentModel(m), ctx, opts),
+      streamSimple: (m, ctx, opts) => chat.streamSimple(currentModel(m), ctx, opts),
     });
-    return models;
-  };
+    active = registration;
+    return registration;
+  }
 
-  if (!keyMissing) await registerProviderForMode();
+  async function registerProviderForMode(subscription: boolean) {
+    const request = ++generation;
+    active = undefined; // don't use the old billing route during discovery
+    const scan = await hosts.discover(subscription, isRemoteModel);
+    const { sources } = scan;
+    if (request !== generation) return;
+    // An empty or all-paused response is not an outage. Never guess which
+    // models are subscription-included, even if neither host responds.
+    const fallback = !subscription && !sources.length;
+    const candidates = mergeCatalogues(fallback
+      ? [{ host: scan.preferred, models: CURATED_BASES.map((id) => ({ id })) }]
+      : sources);
+    if (!fallback) {
+      const lookups: Promise<void>[] = [];
+      for (const [id, choices] of candidates) {
+        const pin = subscription ? undefined : routingPrefs[id]?.provider;
+        for (const choice of choices) {
+          // Only Claude needs extra pricing. For saved pins, fill in missing
+          // provider lists without querying all the unpinned models.
+          const needsPrice = isClaudeModel(id) && (choice === choices[0] || !!pin);
+          if (!needsPrice && (!pin || choice.providerIds)) continue;
+          lookups.push(discoverProviders(id, choice.host).then((result) => {
+            if (result.kind !== "ok") return;
+            if (needsPrice) choice.price = result.discovery.defaultPrice;
+            choice.providerIds = availableProviders(result).map((row) => row.provider);
+          }));
+        }
+      }
+      await Promise.all(lookups);
+    }
+    if (request !== generation) return;
+    return publish({ subscription, ...scan, candidates });
+  }
+
+  if (!keyMissing) await registerProviderForMode(subscriptionOnly);
 
   // Standalone, separately billed tools work with any active model. Resolve
   // Pi's current NanoGPT inference credential (including /login/runtime keys),
   // falling back to env/file only when its provider is absent. Never copy
   // provider routing/tier/management headers into standalone requests.
   registerWebTools(pi, {
+    hosts,
     getApiKey: (ctx, signal) => resolveWebApiKey(
       ctx, () => process.env.NANO_GPT_API_KEY?.trim() || loadKeyFromFile(), signal,
     ),
@@ -1055,21 +1155,27 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // when it is known from the event; ctx.model is the fallback.
   const updateStatus = (ctx: UiCtx, model?: { id: string; provider: string }): void => {
     if (!ctx.hasUI) return;
-    const active = model ?? ctx.model;
-    if (!active || active.provider !== PROVIDER_ID) {
+    const modelInUse = model ?? ctx.model;
+    if (!modelInUse || modelInUse.provider !== PROVIDER_ID) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       return;
     }
     let label: string;
     if (keyMissing) {
       label = `web tools ${subscriptionOnly ? "blocked" : "allowed"} · inference mode external`;
+    } else if (!active) {
+      label = "refreshing catalogue";
+    } else if (!active.catalogue.candidates.has(modelInUse.id)) {
+      label = "model unavailable";
     } else if (subscriptionOnly) {
-      label = "subscription";
+      label = "subscription catalogue";
+    } else if (active.blocked.has(modelInUse.id)) {
+      label = "provider unavailable";
     } else {
-      const pref = routingPrefs[active.id];
+      const pref = routingPrefs[modelInUse.id];
       label = pref?.provider ?? (pref?.suffix ? `:${pref.suffix}` : "auto");
     }
-    const tier = serviceTiers[active.id];
+    const tier = serviceTiers[modelInUse.id];
     if (tier) label += ` · tier ${tier}`;
     // Theme colors only in TUI mode; RPC clients get the plain string (theme
     // ANSI codes would otherwise leak into extension_ui_request payloads).
@@ -1080,6 +1186,20 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     ctx.ui.setStatus(STATUS_KEY, themed);
   };
 
+  // Only switch inference routes between independent runs. A failed POST
+  // invalidates the reachability cache, never triggers a replay. Re-discover
+  // rather than merely rewriting URLs: models, prices and pins can differ.
+  pi.on("before_agent_start", async (_event, ctx) => {
+    const previous = active;
+    if (!previous || ctx.model?.provider !== PROVIDER_ID) return;
+    const changed = await hosts.changed(previous.catalogue.sources, ctx.signal);
+    if (!changed || ctx.signal?.aborted || active !== previous) return;
+    const result = await registerProviderForMode(subscriptionOnly);
+    if (!result || active !== result) return;
+    updateStatus(ctx);
+    if (ctx.hasUI) ctx.ui.notify(`[nano-gpt] Hosts changed: ${result.detail}`, result.warning ? "warning" : "info");
+  });
+
   // Per-model routing writes: re-read the file and merge so entries changed on
   // disk after startup (hand edits, another pi instance) survive; only the
   // affected model's entry is touched. Memory mirrors the merged map. The
@@ -1089,10 +1209,9 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     if (pref) routing[modelId] = pref;
     else delete routing[modelId];
     routingPrefs = routing;
-    if (savePersistedConfig({ routing })) {
-      updateStatus(ctx);
-      return true;
-    }
+    if (active) publish(active.catalogue);
+    updateStatus(ctx);
+    if (savePersistedConfig({ routing })) return true;
     ctx.ui.notify(`[nano-gpt] could not write routing prefs to ${KEY_FILE}`, "warning");
     return false;
   };
@@ -1111,11 +1230,9 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   };
 
   // ---- /nano-gpt-subscription ----------------------------------------------
-  // Toggle billing mode: off (default) = standard /api/v1 pay-as-you-go;
-  // on = subscription-only /api/subscription/v1 (quota billing, no balance
-  // spend). Persists and re-registers the provider immediately.
+  // The local switch selects a catalogue and guards paid tools, not key policy.
   pi.registerCommand("nano-gpt-subscription", {
-    description: "Toggle NanoGPT subscription-only billing: on|off (default off)",
+    description: "Use NanoGPT's subscription catalogue and block paid web tools: on|off (default off)",
     getArgumentCompletions: (prefix: string) =>
       ["on", "off"]
         .filter((v) => v.startsWith(prefix))
@@ -1125,16 +1242,16 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       if (!arg) {
         if (!ctx.hasUI) {
           ctx.ui.notify(
-            `[nano-gpt] subscription-only is ${subscriptionOnly ? "ON" : "OFF"}. Usage: /nano-gpt-subscription on|off`,
+            `[nano-gpt] subscription catalogue is ${subscriptionOnly ? "ON" : "OFF"}. ${SUBSCRIPTION_NOTICE} Usage: /nano-gpt-subscription on|off`,
             "info",
           );
           return;
         }
         const choice = await ctx.ui.select(
-          `NanoGPT billing mode (currently ${subscriptionOnly ? "ON" : "OFF"})`,
+          `NanoGPT subscription catalogue (currently ${subscriptionOnly ? "ON" : "OFF"})`,
           [
-            "on — subscription-only: quota billing, subscription models only",
-            "off — standard: pay-as-you-go, all models (default)",
+            "on — subscription models only, paid web tools blocked (key policy controls charges)",
+            "off — standard catalogue, paid web tools allowed (default)",
           ],
         );
         if (!choice) return;
@@ -1146,7 +1263,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       }
       const next = arg === "on";
       if (next === subscriptionOnly) {
-        ctx.ui.notify(`[nano-gpt] subscription-only already ${next ? "ON" : "OFF"}`, "info");
+        ctx.ui.notify(`[nano-gpt] subscription catalogue already ${next ? `ON. ${SUBSCRIPTION_NOTICE}` : "OFF"}`, "info");
         return;
       }
       subscriptionOnly = next;
@@ -1166,18 +1283,18 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         return;
       }
       ctx.ui.notify(
-        `[nano-gpt] subscription-only ${next ? "ON" : "OFF"} — base URL ${baseUrlFor(next)}, refreshing catalogue...`,
+        `[nano-gpt] subscription catalogue ${next ? "ON" : "OFF"} — refreshing from ${hosts.origins.map((host) => new URL(host).host).join(" and ")}...`,
         "info",
       );
-      const models = await registerProviderForMode();
-      if (catalogSource === "fallback") {
-        ctx.ui.notify(
-          "[nano-gpt] live catalogue unreachable — showing the curated fallback list, which may not match this billing mode's real catalogue",
-          "warning",
-        );
-      }
+      const result = await registerProviderForMode(next);
+      if (!result || active !== result) return; // superseded by another switch
+      updateStatus(ctx);
+      ctx.ui.notify(
+        `[nano-gpt] ${result.detail}${next ? `. ${SUBSCRIPTION_NOTICE}` : ""}`,
+        result.warning ? "warning" : "info",
+      );
       const current = ctx.model;
-      if (current && current.provider === PROVIDER_ID && !models.some((m) => m.id === current.id)) {
+      if (current && current.provider === PROVIDER_ID && !result.catalogue.candidates.has(current.id)) {
         ctx.ui.notify(
           `[nano-gpt] current model ${current.id} is not in the ${next ? "subscription" : "standard"} catalogue — run /model to pick another`,
           "warning",
@@ -1382,59 +1499,54 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         ctx.ui.notify(`[nano-gpt] ${model.id}: provider auto (platform picks)`, "info");
         return;
       }
-      const result = await discoverProviders(model.id);
-      if (result.kind === "ok" && !result.discovery.supportsProviderSelection) {
-        ctx.ui.notify(`[nano-gpt] ${model.id} does not support provider selection`, "warning");
+      const registration = active;
+      const choices = registration?.catalogue.candidates.get(model.id);
+      if (!registration || !choices) {
+        ctx.ui.notify("[nano-gpt] model not in the current catalogue — wait for refresh or select another model", "warning");
         return;
       }
-      const discovery = result.kind === "ok" ? result.discovery : undefined;
-      const available = discovery?.rows.filter((r) => r.available !== false) ?? [];
-      let chosen: string;
-      if (arg) {
-        if (discovery && !discovery.rows.some((r) => r.provider === arg)) {
-          ctx.ui.notify(
-            `[nano-gpt] "${arg}" is not a provider for ${model.id} — run /nano-gpt-provider without args to list`,
-            "error",
-          );
-          return;
+      // Merge selectable upstreams in host preference order, just as for
+      // models. A provider exposed only on the website must remain pinnable.
+      const results = await Promise.all(choices.map((m) => discoverProviders(model.id, m.host)));
+      if (active !== registration) return;
+      const available = new Map<string, ProviderRow>();
+      for (const result of results) {
+        for (const row of availableProviders(result)) {
+          if (!available.has(row.provider)) available.set(row.provider, row);
         }
-        if (result.kind === "failed") {
-          // Discovery unreachable: accept the pin but say validation didn't
-          // happen — it persists, and provider-selection support is unchecked.
-          ctx.ui.notify(
-            `[nano-gpt] could not validate "${arg}" against live provider discovery (${result.reason}) — pinning anyway; /nano-gpt-provider off to undo`,
-            "warning",
-          );
-        }
-        chosen = arg;
-      } else {
+      }
+      const failure = results.find((result) => result.kind === "failed");
+      if (!available.size || (arg && !available.has(arg))) {
+        const reason = failure ? `could not verify providers for ${model.id}: ${failure.reason}`
+          : arg ? `"${arg}" is not an available provider for ${model.id} — run /nano-gpt-provider without args to list`
+          : `no selectable providers for ${model.id}`;
+        ctx.ui.notify(`[nano-gpt] ${reason}`, "warning");
+        return;
+      }
+      let chosen = arg;
+      if (!chosen) {
         if (!ctx.hasUI) {
-          ctx.ui.notify(`[nano-gpt] usage: /nano-gpt-provider <provider-id>|off`, "info");
+          ctx.ui.notify("[nano-gpt] usage: /nano-gpt-provider <provider-id>|off", "info");
           return;
         }
-        if (result.kind === "failed") {
-          ctx.ui.notify(
-            `[nano-gpt] could not check providers for ${model.id}: ${result.reason}`,
-            "error",
-          );
-          return;
-        }
-        if (available.length === 0) {
-          ctx.ui.notify(`[nano-gpt] no providers available for ${model.id}`, "warning");
-          return;
-        }
-        const sorted = [...available].sort((a, b) => providerPricePer1k(a) - providerPricePer1k(b));
+        const sorted = [...available.values()].sort((a, b) => providerPricePer1k(a) - providerPricePer1k(b));
         const labels = ["auto — platform picks the provider", ...sorted.map(providerRowLabel)];
         const pick = await ctx.ui.select(`Provider for ${model.id}`, labels);
-        if (!pick) return;
-        if (pick.startsWith("auto")) {
+        if (!pick || active !== registration) return;
+        if (pick === labels[0]) {
           setRouting(ctx, model.id, undefined);
           ctx.ui.notify(`[nano-gpt] ${model.id}: provider auto (platform picks)`, "info");
           return;
         }
         chosen = pick.split(" · ")[0] as string;
       }
-      // Exclusive with a routing suffix upstream: setting one clears the other.
+      // The picker may be fresher than /models. Publish exactly the routes
+      // just verified; a failed discovery must not win over a verified one.
+      choices.forEach((choice, i) => {
+        const result = results[i];
+        choice.providerIds = availableProviders(result).map((row) => row.provider);
+        if (isClaudeModel(model.id) && result.kind === "ok") choice.price = result.discovery.defaultPrice ?? choice.price;
+      });
       setRouting(ctx, model.id, { provider: chosen });
       ctx.ui.notify(
         `[nano-gpt] ${model.id} → provider ${chosen} (pay-as-you-go; routing suffix cleared)`,
@@ -1511,7 +1623,12 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       }
       // Suffixes only affect provider-selection-capable models; best-effort
       // warn when discovery says the model is not capable.
-      const result = await discoverProviders(model.id);
+      const registration = active;
+      // Setting a suffix clears any pin and restores the default host.
+      const route = registration?.catalogue.candidates.get(model.id)?.[0];
+      if (!route || subscriptionOnly) return;
+      const result = await discoverProviders(model.id, route.host);
+      if (active !== registration) return;
       if (result.kind === "ok" && !result.discovery.supportsProviderSelection) {
         ctx.ui.notify(
           `[nano-gpt] note: ${model.id} does not support provider selection — :${suffix} may be ignored`,
@@ -1534,7 +1651,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     const model = ctx.model;
     if (!model || model.provider !== PROVIDER_ID) return;
     const pref = routingPrefs[model.id];
-    if (pref?.provider) event.headers["X-Provider"] = pref.provider;
+    if (pref?.provider && !active?.blocked.has(model.id)) event.headers["X-Provider"] = pref.provider;
   });
 
   // Combine routing, tier, and Claude cache opt-in in one payload update. A
@@ -1569,7 +1686,9 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     if (model.provider !== PROVIDER_ID) return;
     if (subscriptionOnly) return;
     const pref = routingPrefs[model.id];
-    if (pref?.provider) {
+    if (active?.blocked.has(model.id)) {
+      ctx.ui.notify(`[nano-gpt] ${model.id}: saved provider unavailable; change or clear it with /nano-gpt-provider`, "warning");
+    } else if (pref?.provider) {
       ctx.ui.notify(`[nano-gpt] ${model.id}: provider ${pref.provider} (pay-as-you-go)`, "info");
     } else if (pref?.suffix) {
       ctx.ui.notify(`[nano-gpt] ${model.id}: routing :${pref.suffix}`, "info");
@@ -1589,9 +1708,15 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       );
       return;
     }
+    if (!active) return;
+    if (active.blocked.size) {
+      ctx.ui.notify(`[nano-gpt] Unavailable provider pins: ${active.blocked.size}. Change or clear them with /nano-gpt-provider.`, "warning");
+    }
+    const status = active.catalogue.candidates.size ? "ready" : "no active models";
     ctx.ui.notify(
-      `[nano-gpt] ready (${catalogSource} catalogue, subscription-only ${subscriptionOnly ? "ON" : "off"})`,
-      "info",
+      `[nano-gpt] ${status} (${active.detail}, subscription catalogue ${subscriptionOnly ? "ON" : "off"})` +
+        (subscriptionOnly ? `. ${SUBSCRIPTION_NOTICE}` : ""),
+      active.warning ? "warning" : "info",
     );
   });
 

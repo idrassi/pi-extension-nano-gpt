@@ -30,7 +30,7 @@ async function setup(t, { envKey = ENV_KEY, runtimeKey = STORED_KEY, fileKey = F
   else process.env.NANO_GPT_API_KEY = envKey;
   if (managementToken === null) delete process.env.NANO_GPT_MANAGEMENT_TOKEN;
   else process.env.NANO_GPT_MANAGEMENT_TOKEN = managementToken;
-  writeFileSync(config, JSON.stringify({ ...(fileKey === null ? {} : { apiKey: fileKey }) }));
+  writeFileSync(config, JSON.stringify({ apiHost: "direct", ...(fileKey === null ? {} : { apiKey: fileKey }) }));
   t.mock.method(console, "error", () => {});
   const state = { runtimeKey, provider, authCalls: 0, registrations: 0, response: undefined, resolveAuth: undefined };
   const requests = [];
@@ -41,6 +41,7 @@ async function setup(t, { envKey = ENV_KEY, runtimeKey = STORED_KEY, fileKey = F
     // Only mocked public discovery and control-plane calls are allowed.
     if (url.endsWith("/models?detailed=true")) return Response.json({ data: [{ id: "vendor/model" }] });
     const parsed = new URL(url);
+    // Both authenticated steps stay on the website, even with a fixed chat host.
     assert.equal(parsed.origin, "https://nano-gpt.com");
     assert.equal(init.redirect, "error");
     assert.ok(init.signal instanceof AbortSignal);
@@ -273,7 +274,7 @@ test("Pi runtime: ZDR follows stored and changed runtime credentials with a diff
   const credentials = AuthStorage.inMemory({ "nano-gpt": { type: "api_key", key: STORED_KEY } });
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
   runtime.registerProvider("nano-gpt", {
-    api: "openai-completions", baseUrl: "https://nano-gpt.com/api/v1", apiKey: "$NANO_GPT_API_KEY", authHeader: true,
+    api: "openai-completions", baseUrl: "https://api.nano-gpt.com/api/v1", apiKey: "$NANO_GPT_API_KEY", authHeader: true,
     headers: { "x-provider": "not-for-control-plane", "x-management-token": "not-for-control-plane" }, models: [],
   });
   ctx.modelRegistry = new ModelRegistry(runtime);

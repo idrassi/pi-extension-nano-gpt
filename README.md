@@ -15,16 +15,32 @@ at upstream list price — as a pi provider.
 
 ## How it works
 
-- **Base URL:** `https://nano-gpt.com/api/v1` (OpenAI-compatible Chat Completions).
-  Discovery and inference both use this documented canonical host.
+- **Base URLs:** `https://api.nano-gpt.com/api/v1` (direct API host, preferred)
+  and `https://nano-gpt.com/api/v1` (website host), both OpenAI-compatible Chat
+  Completions. NanoGPT recommends the direct host for API-key requests — it
+  accepts larger request bodies (the website host rejects over ~4.5 MB with
+  HTTP 413) and runs requests longer. During deployment rollouts the two
+  hosts can serve different catalogues: a model listed
+  on one host may be unavailable on the other. See
+  [API Hosts](https://docs.nano-gpt.com/api-reference/miscellaneous/api-hosts).
+- **Catalogue discovery:** by default both hosts are queried in parallel and the results
+  merged, one entry per model id. Each model is then served by a host that lists
+  both the model and its [pinned provider](#provider-and-routing-selection-pay-as-you-go-only),
+  if any. The direct host wins ties. Pricing and limits come from the serving
+  host; prices and subscription eligibility can differ during rollouts. If only
+  the website host answers, every model is served through it. Entries paused
+  on every host that lists them (`available: false`) are hidden; models a
+  lagging host has not dropped yet are kept, not pruned. See
+  [API host selection](#api-host-selection) for fallback and manual overrides.
 - **Auth:** `Authorization: Bearer <key>`, read from `~/.pi/agent/nano-gpt.json`
   or `NANO_GPT_API_KEY` (see [Add your API key](#add-your-api-key)).
 - **Catalogue and metadata:** fetched live from `GET /models?detailed=true` at
   startup, which returns each model's context window, max output, pricing, and
   capabilities ([docs](https://docs.nano-gpt.com/api-reference/endpoint/models)).
-  If the fetch fails, a curated fallback list is used. A small `CURATED`
-  overlay fills values the API omits, such as cache-write pricing for some
-  models.
+  Malformed rows are ignored. If neither host answers, a curated fallback list
+  is used **only in standard mode**. An empty or entirely paused catalogue
+  stays empty. A small `CURATED` overlay fills values the API omits, such as
+  cache-write pricing for some models.
 - **Output budgets:** the model keeps its advertised output ceiling. If a
   particular route rejects the requested budget, the extension negotiates a
   smaller one for that request only (see [Route-specific output limits](#route-specific-output-limits)).
@@ -73,7 +89,7 @@ repository, then copy the extension into a subdirectory:
 git clone https://github.com/idrassi/pi-extension-nano-gpt.git
 mkdir -p ~/.pi/agent/extensions/nano-gpt
 cp pi-extension-nano-gpt/index.ts pi-extension-nano-gpt/chat-budget.ts \
-  pi-extension-nano-gpt/web-tools.ts \
+  pi-extension-nano-gpt/api-hosts.ts pi-extension-nano-gpt/web-tools.ts \
   pi-extension-nano-gpt/web-auth.ts pi-extension-nano-gpt/web-output.ts \
   pi-extension-nano-gpt/package.json ~/.pi/agent/extensions/nano-gpt/
 ```
@@ -112,6 +128,54 @@ Alternatively, `export NANO_GPT_API_KEY=...` takes precedence over the file.
 Pi's stored `/login` credentials and runtime key overrides take precedence over
 this provider configuration when resolving inference, web-tool, and ZDR credentials.
 
+## API host selection
+
+In `~/.pi/agent/nano-gpt.json`, optionally add `apiHost` alongside the key,
+then run `/reload` or restart pi:
+
+```json
+{
+  "apiKey": "sk_your_real_nano_gpt_key",
+  "apiHost": "auto"
+}
+```
+
+| `apiHost` | Discovery, inference and [web tools](#web-tools) |
+|---|---|
+| `auto` (default) | Use both hosts when available. If only one responds, use it for all seven tools and the models and pins it advertises. |
+| `direct` | Only `api.nano-gpt.com`; no fallback to the website. |
+| `website` | Only `nano-gpt.com`; no fallback to the direct host. |
+
+Other values, including custom URLs, are rejected. A fixed host can mean fewer
+models or unavailable pins. The website-only [ZDR commands](#zero-data-retention-routing)
+are independent of this setting.
+
+In `auto`, the extension learns reachability from public catalogue requests.
+After one usable catalogue arrives, a slow peer gets a lightweight probe.
+If it responds successfully, it keeps the full 15-second discovery window.
+The extension rechecks on demand before a new NanoGPT agent run or web call, after five
+minutes when both hosts answered or 30 seconds otherwise. A connection failure
+also triggers a check on the next operation. These checks use unauthenticated
+`HEAD /api/v1/models` requests, not paid calls. A change in reachable hosts
+triggers fresh catalogue discovery before inference, so a switch also checks
+model availability, provider pins, limits and prices. In standard mode, if
+discovery fails entirely, curated models prefer a responding host, then the
+last known working host, then the direct host.
+
+**Fallback never replays a submitted request on another host.** A cached
+route can fail between checks. If a chat POST loses its reply or the stream
+breaks, the extension reports uncertain billing and prevents pi's automatic
+transport and agent retries. Check usage before resubmitting. Explicit HTTP
+rejections still follow pi's retry policy and
+[same-host output budget recovery](#route-specific-output-limits).
+Use `/reload` to force fresh discovery.
+
+**IPv6-only networks:** neither hostname returned an AAAA record when tested.
+The extension checks actual connectivity rather than assuming IPv6 support
+from a hostname. If neither host resolves or connects, check DNS and routing;
+you may need DNS64/NAT64 or a proxy with IPv4 access. Selecting `website`
+does not provide IPv6 connectivity by itself.
+
 ## Zero Data Retention routing
 
 NanoGPT implements ZDR as a server-side policy on an inference API key. It is
@@ -119,6 +183,8 @@ not a chat-completions parameter or model suffix. The extension identifies the
 active inference key through `GET /api/v1/usage`, reads its current policy, and
 updates that exact key through the
 [Management API](https://docs.nano-gpt.com/api-reference/management-api).
+Both the usage lookup and the website-only Management API use
+`https://nano-gpt.com`, even when `apiHost` is `direct`.
 Each command resolves NanoGPT's current pi credential, even when another provider's
 model is selected, then discovers its key ID afresh. Stored `/login` and runtime
 credentials win over environment/file configuration. Registered-provider auth
@@ -170,30 +236,46 @@ Anonymized. See NanoGPT's
 
 ## Billing modes
 
-NanoGPT exposes two interchangeable base URLs; the extension switches between
-them and remembers the choice in `nano-gpt.json` (`"subscriptionOnly":` boolean):
+**To prevent balance charges, set the inference API key to “Subscription only”
+in [NanoGPT's billing settings](https://docs.nano-gpt.com/api-reference/miscellaneous/billing-override#api-key-billing-settings).**
+The extension does not change this server-side policy. [Both chat URLs use
+the same billing rules](https://docs.nano-gpt.com/api-reference/endpoint/chat-completion):
+even on the subscription URL, uncovered requests can be billed to the balance
+if the key allows it. Conversely, a standard request can use subscription quotas.
+
+`/nano-gpt-subscription` controls the local catalogue and paid-tool guard.
+The choice persists in `nano-gpt.json` (`"subscriptionOnly":` boolean).
 
 | | `off` (default) | `on` |
 |---|---|---|
 | Base URL | `…/api/v1` | `…/api/subscription/v1` |
-| Models | everything visible | subscription-included only |
-| Billing | pay-as-you-go from prepaid balance (list price) | subscription token quotas — can never spend the balance |
-| Provider routing | available | not applied |
+| Models | standard catalogue | subscription-included only |
+| Provider pins, suffixes and explicit Claude caching | available | not applied |
+| Standalone paid web tools | allowed | blocked |
 
 ```
-/nano-gpt-subscription on     # quota billing, subscription models only
-/nano-gpt-subscription off    # standard pay-as-you-go (default)
+/nano-gpt-subscription on     # subscription catalogue, block paid web tools
+/nano-gpt-subscription off    # standard catalogue, allow paid web tools
 /nano-gpt-subscription        # status + interactive picker
 ```
 
-When this extension registered inference using an env/file key, the toggle
-re-registers the provider immediately (no `/reload`) and refetches the catalogue
-from the matching endpoint. If the current model is not in the new catalogue
-you are prompted to `/model` again. Without an env/file key at startup, the
-command still changes and persists the paid-web-tool guard, but does not
-reconfigure an independently registered inference provider; its billing mode
-must be verified separately. The status bar explicitly identifies that case
-rather than claiming inference is subscription-only.
+Switching refreshes the catalogue without `/reload`. New chat requests are
+blocked during the refresh. Pi's scoped models use the current route even if
+selected before the switch. If a model is absent from the new catalogue, its
+requests are blocked until you choose an available model with `/model`. If
+neither host answers in subscription mode, inference stays blocked; retry with
+`/reload`. A switch cannot cancel charges for requests already submitted.
+
+These checks apply to models registered by this extension. Use pi's
+`modelOverrides` for custom limits rather than redefining the provider's API
+or base URL in `models.json`. The extension uses a private dispatch ID
+(`nano-gpt-completions`) so pi cannot bypass its checks with a built-in adapter
+when the catalogue is empty. Chat requests and transcripts still use pi's
+OpenAI Chat Completions adapter.
+
+Without an env/file key at startup, the command still changes and persists
+the paid-web-tool guard, but does not reconfigure an independently registered
+inference provider. The status bar identifies that case.
 
 ## Web tools
 
@@ -202,7 +284,7 @@ model suffix, or npm dependency is needed. They work with **any tool-capable
 model**, not just models served by NanoGPT. Ask pi to search, read or extract
 public pages, map/crawl a site, retrieve video transcripts, or research a topic:
 
-| Tool | Purpose | NanoGPT endpoint |
+| Tool | Purpose | Preferred endpoint in `auto` |
 |---|---|---|
 | `nano_gpt_web_search` | Search with explicit query and source URLs | `POST https://nano-gpt.com/api/web` |
 | `nano_gpt_web_scrape` | Read 1–5 public pages as markdown or HTML | `POST https://nano-gpt.com/api/scrape-urls` |
@@ -223,10 +305,12 @@ headers, routing pins, service tiers, or Claude caching controls. They do not
 change inference requests or silently add `:online` / `scraping` options.
 Without a key, calls fail rather than making an unauthenticated request.
 
-Search and scrape keep using `https://nano-gpt.com`. The other five tools use
-`https://api.nano-gpt.com` for longer runtimes, following the
-[API Hosts documentation](https://docs.nano-gpt.com/api-reference/miscellaneous/api-hosts).
-The direct host is **IPv4-only**; there is no automatic host fallback or retry.
+When both hosts are reachable, search and scrape prefer `nano-gpt.com`.
+The other five tools prefer `api.nano-gpt.com` for longer runtimes. All seven
+use the same [host selection](#api-host-selection) **before** submission.
+If no host is available in `auto`, no paid web request is sent. Cancellation,
+a changed account during probing or enabling the subscription guard also
+stops submission. After submission, cancellation may not prevent charges.
 
 ### Search options
 
@@ -400,8 +484,8 @@ upstream-reported costs when present; these are not added to pi's model-token
 cost estimate. Tool bounds are local safety limits, not claims about API maxima.
 Neither response-size limits nor timeouts bound work already processed or billed.
 
-To preserve the extension's no-balance-spending guarantee, all seven tools **refuse
-to run while `/nano-gpt-subscription on` is active**, including after reload.
+All seven tools **refuse to run while `/nano-gpt-subscription on` is active**,
+including after reload.
 Use `/nano-gpt-subscription off` to allow paid web requests. The tools remain
 registered so the model can see the reason for refusal; there is no hidden
 pay-as-you-go fallback. Requests are never automatically retried: even a
@@ -431,8 +515,8 @@ Output serialization is bounded to 16 MiB to avoid pretty-printing amplification
 exceptionally large formatted output may be
 incomplete even in its artifact, as indicated in the result. Safety rejection
 after receiving a response does not undo billing. Esc cancellation and the
-request timeout cover authentication and response downloads as well as connection
-setup; output persistence also honors Esc. HTTP/API errors are reported without
+request timeout cover authentication, host probes, connection setup and response
+downloads; output persistence also honors Esc. HTTP/API errors are reported without
 automatic retries.
 
 ## Claude prompt caching
@@ -517,6 +601,11 @@ Notes:
 - Provider selection works only for models reporting
   `supportsProviderSelection` (checked live via `GET /api/models/:id/providers`);
   routing suffixes are ignored by models that don't support it.
+- The picker checks every host that lists the model. A website-only pin switches
+  the model to the website host; clearing the pin restores the preferred host.
+  If no host advertises a saved pin, the extension blocks that model instead
+  of silently routing elsewhere. Choose a different provider or clear it with
+  `/nano-gpt-provider off`. A new pin requires successful live verification.
 - The provider picker shows NanoGPT's live route-level privacy classification
   beside each provider and its price: `ZDR`, `non-ZDR · no training`,
   `non-ZDR · logs · training unknown`, `non-ZDR · logs + training`, or
@@ -527,8 +616,8 @@ Notes:
   `vendor/x:thinking`. Re-run the command after switching variants.
 - While a nano-gpt model is selected, the effective routing choice is always
   visible in pi's status bar: `nano-gpt · <provider>` (pin), `nano-gpt · :fast`
-  (suffix), `nano-gpt · auto`, or `nano-gpt · subscription` in
-  subscription-only mode. A selected service tier is appended, for example
+  (suffix), `nano-gpt · auto`, or `nano-gpt · subscription catalogue` in
+  subscription mode. A selected service tier is appended, for example
   `nano-gpt · auto · tier priority`. The entry refreshes on every change and
   clears when the active model is not from nano-gpt.
 
@@ -613,12 +702,15 @@ billable API calls or verify NanoGPT's server-side spending enforcement.
 ## Files
 
 - `index.ts` — provider registration, preferences, commands, and hooks
-- `chat-budget.ts` — request-local recovery for rejected chat output budgets
+- `api-hosts.ts` — host selection, public catalogue discovery and reachability checks
+- `chat-budget.ts` — chat delivery safeguards and request-local output budget recovery
 - `web-tools.ts` — standalone web tool schemas, validation, and API calls
 - `web-auth.ts` — request-time NanoGPT credential resolution through pi
 - `web-output.ts` — response complexity limits, bounded serialization, and best-effort artifacts
 - `package.json` — pi extension manifest and check script (no npm dependencies)
-- `test/model-catalogue.test.mjs` — canonical endpoint, discovery, and billing-mode regression test
+- `test/api-hosts.test.mjs` — reachability, recovery and web submission safety
+- `test/model-catalogue.test.mjs` — dual-host discovery, pins and catalogue switching
+- `test/model-routing-runtime.test.mjs` — scoped model switching and route safety in pi
 - `test/chat-budget*.test.mjs` — route-specific budgets, retry safeguards, and optional pi streaming integration
 - `test/service-tier.test.mjs` — runtime switch integration test
 - `test/web-tools.test.mjs` — web API contracts, billing guard, cancellation, output limits, and extension integration

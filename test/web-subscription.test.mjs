@@ -21,7 +21,12 @@ test("runtime-only credentials can enable and persist the paid-tool guard withou
   writeFileSync(config, JSON.stringify({ subscriptionOnly: false, custom: "preserve" }));
   t.mock.method(console, "error", () => {});
   const requests = [];
+  const probes = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "HEAD") {
+      probes.push({ url, headers: init.headers });
+      return new Response(null);
+    }
     assert.equal(url, "https://nano-gpt.com/api/web", "guard toggle must not fetch or replace an inference catalogue");
     assert.equal(init.headers.Authorization, "Bearer stored-runtime-key");
     requests.push({ url, ...init });
@@ -53,13 +58,19 @@ test("runtime-only credentials can enable and persist the paid-tool guard withou
   const { default: load } = await import("../index.ts");
   await load(pi);
   const search = () => tools.get("nano_gpt_web_search").execute("id", { query: "q" }, undefined, undefined, ctx);
+  assert.deepEqual(probes, [], "no probe before a runtime credential is available");
   await search();
+  assert.deepEqual(probes, [
+    { url: "https://api.nano-gpt.com/api/v1/models", headers: undefined },
+    { url: "https://nano-gpt.com/api/v1/models", headers: undefined },
+  ]);
   assert.equal(requests.length, 1);
   ctx.model = { provider: "nano-gpt", id: "external-model" };
   await commands.get("nano-gpt-subscription").handler("on", ctx);
   assert.equal(statuses.get("nano-gpt"), "nano-gpt · web tools blocked · inference mode external");
   await assert.rejects(search(), /subscription-only/);
   assert.equal(requests.length, 1);
+  assert.equal(probes.length, 2, "no probes while paid tools are blocked");
   assert.deepEqual(JSON.parse(readFileSync(config, "utf8")), { subscriptionOnly: true, custom: "preserve" });
   assert.ok(notices.some((message) => /paid web tools BLOCKED.*inference provider configuration was not changed/.test(message)));
   assert.equal(ctx.modelRegistry.getProvider("nano-gpt"), provider);

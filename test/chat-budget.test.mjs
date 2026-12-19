@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { withBudgetRecovery } from "../chat-budget.ts";
 
-const base = "https://nano-gpt.com/api/v1";
-const subscription = "https://nano-gpt.com/api/subscription/v1";
+const base = "https://api.nano-gpt.com/api/v1";
+const subscription = "https://api.nano-gpt.com/api/subscription/v1";
+// NanoGPT's website host serves the models only it lists.
+const website = "https://nano-gpt.com/api/v1";
 const id = "vendor/reasoner";
 const model = { id, maxTokens: 10_001 };
 const payload = { model: id, messages: [{ role: "user", content: "hi" }], max_completion_tokens: model.maxTokens, stream: true };
@@ -142,6 +144,24 @@ test("unknown ceiling: reduce the actual wire budget, stop on success, and don't
   ceiling = 10_001;
   assert.equal((await run()).status, 200);
   assert.deepEqual(budgets, [10_001, 5_000, 10_001]);
+});
+
+test("rejections are inspected on the chat URL of every serving host, and nowhere else", async () => {
+  const chat = provider(undefined, [base, website]);
+  const seen = [];
+  const send = chat.streamSimple(model, {}, { fetch: async (url, init) => {
+    seen.push(url);
+    return JSON.parse(init.body).max_completion_tokens > 5_000 ? rejection() : new Response("OK");
+  } });
+  assert.equal((await post(send)).status, 200, "the preferred host's chat URL is inspected");
+  assert.equal((await post(send, payload, website)).status, 200, "and so is the other serving host's");
+  const elsewhere = await send("https://unrelated.example/v1/chat/completions", { method: "POST", body: JSON.stringify(payload) });
+  assert.equal(elsewhere.status, 400, "any other URL's rejection passes through untouched");
+  assert.deepEqual(seen, [
+    `${base}/chat/completions`, `${base}/chat/completions`,
+    `${website}/chat/completions`, `${website}/chat/completions`,
+    "https://unrelated.example/v1/chat/completions",
+  ]);
 });
 
 test("only a full implicit catalogue budget may give way to the route default", async () => {

@@ -64,21 +64,48 @@ function hasBudget(params: Record<string, unknown> | undefined): boolean {
   return !!params && FIELDS.some((field) => Object.hasOwn(params, field));
 }
 
+interface ChatGuard {
+  assertCurrent(): void;
+  invalidate(): void;
+  lazyStream: typeof import("@earendil-works/pi-ai/compat").lazyStream;
+}
+
+const UNCONFIRMED = "NanoGPT did not return a complete reply. Billing is uncertain; check usage before resubmitting.";
+
 /** Decorate only this provider's Chat Completions transport. Pi still owns
- * authentication, message conversion, stream events, cancellation and usage. */
+ * authentication, message conversion, stream events, cancellation and usage.
+ * `baseUrl` lists every base URL whose Chat Completions rejections belong to
+ * this provider — one per host that serves its models. */
 export function withBudgetRecovery(
-  api: ProviderStreams, baseUrl: string, catalogue: readonly BudgetMetadata[], pinnedLimit: PinnedLimit,
+  api: ProviderStreams, baseUrl: string | readonly string[], catalogue: readonly BudgetMetadata[], pinnedLimit: PinnedLimit,
+  guard?: ChatGuard,
 ): ProviderStreams {
+  const chatUrls = new Set((typeof baseUrl === "string" ? [baseUrl] : baseUrl).map((base) => `${base}/chat/completions`));
   const metadata = new Map(catalogue.map(({ id, max_output_tokens, sampling_parameters }) =>
     [id, { max_output_tokens, sampling_parameters }] as const));
-  function fetchFor(model: Model<Api>, options: StreamOptions | undefined, simple: boolean): typeof fetch {
+  function fetchFor(
+    model: Model<Api>, options: StreamOptions | undefined, simple: boolean, delivery: { uncertain: boolean },
+  ): typeof fetch {
     const send = options?.fetch ?? globalThis.fetch;
+    const submit: typeof fetch = async (input, init) => {
+      // Payload hooks and budget rejections can span a billing-mode switch.
+      guard?.assertCurrent();
+      // An SDK transport retry must not replay an unconfirmed POST, even on
+      // the same host. A 307/308 must not redirect it to a different host.
+      if (guard && delivery.uncertain) throw new Error(UNCONFIRMED);
+      delivery.uncertain = true;
+      const response = await send(input, { ...init, redirect: "error" });
+      // An explicit rejection can be handled normally. For a successful HTTP
+      // response, delivery remains uncertain until the stream finishes.
+      delivery.uncertain = response.ok;
+      return response;
+    };
     let retries = 0; // per completion, including any transport retries by Pi
     return async (input, init) => {
-      let res = await send(input, init);
+      let res = await submit(input, init);
       // Don't clone a successful stream or parse a potentially large prompt on
       // an unrelated failure. Only the SDK's replayable URL + JSON POST qualifies.
-      if (res.status !== 400 || String(input) !== `${baseUrl}/chat/completions` || retries >= MAX_RETRIES ||
+      if (res.status !== 400 || !chatUrls.has(String(input)) || retries >= MAX_RETRIES ||
           init?.method?.toUpperCase() !== "POST" || typeof init.body !== "string") return res;
       let rejection = await readBudgetRejection(res);
       if (!rejection) return res;
@@ -130,7 +157,7 @@ export function withBudgetRecovery(
         await res.body?.cancel();
         await options?.onResponse?.({ status: res.status, headers: Object.fromEntries(res.headers) }, model);
         signal?.throwIfAborted();
-        res = await send(input, { ...init, headers, signal, body: JSON.stringify(body) });
+        res = await submit(input, { ...init, headers, signal, body: JSON.stringify(body) });
         if (next === undefined || retries >= MAX_RETRIES) break;
         current = next;
         rejection = await readBudgetRejection(res);
@@ -138,8 +165,30 @@ export function withBudgetRecovery(
       return res;
     };
   }
+
+  function start(
+    method: "stream" | "streamSimple", model: Model<Api>, ctx: Parameters<ProviderStreams["stream"]>[1], options?: StreamOptions,
+  ) {
+    const delivery = { uncertain: false };
+    const source = api[method](model, ctx, { ...options, fetch: fetchFor(model, options, method === "streamSimple", delivery) });
+    if (!guard) return source;
+    // Pi also retries at the agent level. Surface an interrupted POST or
+    // stream as a billing warning (non-retryable), not a transient error.
+    // A caller abort stays an abort; an SDK timeout is not a caller abort.
+    async function* events() {
+      for await (const event of source) {
+        if (event.type === "error" && event.reason === "error" && delivery.uncertain && !options?.signal?.aborted) {
+          guard?.invalidate();
+          const detail = event.error.errorMessage;
+          yield { ...event, error: { ...event.error, errorMessage: detail ? `${UNCONFIRMED} ${detail}` : UNCONFIRMED } };
+        } else yield event;
+      }
+    }
+    return guard.lazyStream(model, async () => events(), undefined, options?.signal);
+  }
+
   return {
-    stream: (m, ctx, opts) => api.stream(m, ctx, { ...opts, fetch: fetchFor(m, opts, false) }),
-    streamSimple: (m, ctx, opts) => api.streamSimple(m, ctx, { ...opts, fetch: fetchFor(m, opts, true) }),
+    stream: (m, ctx, opts) => start("stream", m, ctx, opts),
+    streamSimple: (m, ctx, opts) => start("streamSimple", m, ctx, opts),
   };
 }

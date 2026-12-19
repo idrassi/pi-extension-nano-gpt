@@ -7,10 +7,9 @@
  * https://docs.nano-gpt.com/api-reference/endpoint/youtube-transcribe
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { DIRECT_HOST, WEBSITE_HOST, type ApiHosts } from "./api-hosts.ts";
 import { assertResponseComplexity, outputResult } from "./web-output.ts";
 
-const API_HOST = "https://nano-gpt.com";
-const DIRECT_API_HOST = "https://api.nano-gpt.com";
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const SEARCH_PROVIDERS = ["linkup", "tavily", "exa", "kagi", "perplexity", "valyu", "brave", "sofya", "firecrawl"];
 const OUTPUT_TYPES = ["searchResults", "sourcedAnswer", "structured"];
@@ -28,6 +27,7 @@ const domainsSchema = {
 };
 
 interface WebToolOptions {
+  hosts?: ApiHosts;
   getApiKey(ctx?: ExtensionContext, signal?: AbortSignal): string | undefined | Promise<string | undefined>;
   isSubscriptionOnly(): boolean;
 }
@@ -177,7 +177,7 @@ function scrapeBody(params: ScrapeParams): JsonObject {
 }
 
 // The deadline remains active while downloading/decoding the body, not just until headers arrive.
-async function readResponse(response: Response): Promise<string> {
+async function readResponse(response: Response): Promise<string | undefined> {
   if (!response.body) return "";
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -190,7 +190,7 @@ async function readResponse(response: Response): Promise<string> {
       bytes += value.byteLength;
       if (bytes > MAX_RESPONSE_BYTES) {
         await reader.cancel();
-        throw new Error("NanoGPT web response exceeded the 10 MiB safety limit; it may already have been billed. Narrow future requests rather than automatically resubmitting.");
+        return undefined;
       }
       text += decoder.decode(value, { stream: true });
     }
@@ -213,18 +213,30 @@ async function request(options: WebToolOptions, path: string, body: JsonObject, 
   const deadline = AbortSignal.timeout(timeout * 1000);
   const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
   let apiKey: string | undefined;
-  let submitted = false;
-  try {
-    apiKey = (await options.getApiKey(ctx, combined))?.trim();
+  let phase: "preflight" | "sending" | "received" = "preflight";
+  const checkAllowed = () => {
     combined.throwIfAborted();
-    // Credential lookup can be asynchronous. Recheck the live spending guard
-    // before submitting, not only before starting authentication.
     if (options.isSubscriptionOnly()) {
       throw new Error("NanoGPT web tools are blocked in subscription-only mode; no paid web request was submitted.");
     }
+  };
+  try {
+    apiKey = (await options.getApiKey(ctx, combined))?.trim();
+    checkAllowed();
     if (!apiKey || /^REPLACE_WITH/i.test(apiKey)) throw new Error("No NanoGPT API key configured; configure NanoGPT in pi or set NANO_GPT_API_KEY / nano-gpt.json and /reload");
-    submitted = true;
-    const response = await fetch(`${transport.directHost ? DIRECT_API_HOST : API_HOST}${path}`, {
+    const preferred = transport.directHost ? DIRECT_HOST : WEBSITE_HOST;
+    const { host, probed } = options.hosts
+      ? await options.hosts.webHost(preferred, combined) : { host: preferred, probed: false };
+    checkAllowed();
+    // A network probe may span a /login or account switch. Don't spend
+    // against either account if the credential changed while we waited.
+    if (probed) {
+      const currentKey = (await options.getApiKey(ctx, combined))?.trim();
+      checkAllowed();
+      if (currentKey !== apiKey) throw new Error("NanoGPT credential changed; no paid web request was submitted.");
+    }
+    phase = "sending";
+    const response = await fetch(`${host}${path}`, {
       method: "POST",
       headers: {
         ...(transport.apiKeyHeader ? { "x-api-key": apiKey } : { Authorization: `Bearer ${apiKey}` }),
@@ -233,7 +245,11 @@ async function request(options: WebToolOptions, path: string, body: JsonObject, 
       body: JSON.stringify(body), signal: combined, redirect: "error",
     });
     const text = await readResponse(response);
+    phase = "received";
     combined.throwIfAborted();
+    if (text === undefined) {
+      throw new Error("NanoGPT web response exceeded the 10 MiB safety limit; it may already have been billed. Narrow future requests rather than automatically resubmitting.");
+    }
     assertResponseComplexity(text);
     let payload: unknown;
     try { payload = JSON.parse(text); } catch {
@@ -277,17 +293,21 @@ async function request(options: WebToolOptions, path: string, body: JsonObject, 
     };
     return { payload: redact(payload) as JsonObject, httpStatus: response.status };
   } catch (error) {
-    const interruption = submitted
-      ? "the request may already have been billed. Do not automatically resubmit."
-      : "no paid web request was submitted.";
+    const interruption = phase === "preflight"
+      ? "no paid web request was submitted."
+      : "the request may already have been billed. Do not automatically resubmit.";
     if (signal?.aborted) throw new Error(`NanoGPT web request cancelled; ${interruption}`);
+    // Only the next independent operation may switch hosts.
+    if (phase === "sending") options.hosts?.invalidate();
     if (deadline.aborted) throw new Error(`NanoGPT web request timed out after ${timeout}s; ${interruption}`);
     // Do not leak credentials even if an upstream error happens to echo a header.
     const message = error instanceof Error ? error.message : "NanoGPT web request failed";
     // Retain enough lookahead to redact a key crossing the visible boundary,
     // without allocating an arbitrarily large upstream error or split array.
     const boundedMessage = message.slice(0, 2048 + (apiKey?.length ?? 0));
-    throw new Error((apiKey ? boundedMessage.replaceAll(apiKey, "[redacted]") : boundedMessage).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 2048));
+    const safe = (apiKey ? boundedMessage.replaceAll(apiKey, "[redacted]") : boundedMessage).replace(/[\x00-\x1f\x7f]/g, " ");
+    const prefix = phase === "sending" ? `NanoGPT web request failed; ${interruption} ` : "";
+    throw new Error((prefix + safe).slice(0, 2048));
   }
 }
 

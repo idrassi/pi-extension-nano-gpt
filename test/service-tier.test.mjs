@@ -88,9 +88,9 @@ test("service tier switch changes the next request, persists per model, and comp
 
     ctx.model = modelA;
     await extension.commands.get("nano-gpt-subscription").handler("on", ctx);
-    assert.equal(extension.providers.at(-1).baseUrl, "https://nano-gpt.com/api/subscription/v1");
+    assert.equal(extension.providers.at(-1).baseUrl, "https://api.nano-gpt.com/api/subscription/v1");
     assert.deepEqual(request({ payload }, ctx), { ...payload, service_tier: "priority" });
-    assert.equal(statuses.get("nano-gpt"), "nano-gpt · subscription · tier priority");
+    assert.equal(statuses.get("nano-gpt"), "nano-gpt · subscription catalogue · tier priority");
 
     // Explicit Claude caching bypasses subscription coverage, so the helper is
     // pay-as-you-go only. A thinking suffix is still a Claude id.
@@ -111,7 +111,7 @@ test("service tier switch changes the next request, persists per model, and comp
 
     const reloaded = mockPi();
     await loadExtension(reloaded.api, chatSdk);
-    assert.equal(reloaded.providers.at(-1).baseUrl, "https://nano-gpt.com/api/subscription/v1");
+    assert.equal(reloaded.providers.at(-1).baseUrl, "https://api.nano-gpt.com/api/subscription/v1");
     ctx.model = modelA;
     assert.deepEqual(reloaded.hooks.get("before_provider_request")({ payload }, ctx), {
       ...payload,

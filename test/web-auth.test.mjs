@@ -245,7 +245,7 @@ test("Pi runtime: stored and runtime overrides win over env/config with another 
   const credentials = AuthStorage.inMemory({ "nano-gpt": { type: "api_key", key: "stored-key" } });
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
   runtime.registerProvider("nano-gpt", {
-    api: "openai-completions", baseUrl: "https://nano-gpt.com/api/v1", apiKey: "$NANO_GPT_API_KEY", authHeader: true,
+    api: "openai-completions", baseUrl: "https://api.nano-gpt.com/api/v1", apiKey: "$NANO_GPT_API_KEY", authHeader: true,
     headers: { "x-routing": "dummy-route", "x-management-token": "dummy-management-secret" }, models: [],
   });
   const ctx = { modelRegistry: new ModelRegistry(runtime), model: { provider: "other-provider", id: "other-model" } };
