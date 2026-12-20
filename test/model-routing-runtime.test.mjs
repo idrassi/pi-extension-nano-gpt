@@ -41,6 +41,10 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   } }));
   let empty = false;
   let directDown = false;
+  let slowProbes;
+  let slowCatalogue;
+  let downloading = false;
+  let probeCount = 0;
   let interruptStream = false;
   let updated = false;
   const posts = [];
@@ -50,7 +54,15 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
     const req = new Request(input, init);
     const url = new URL(req.url);
     if (url.pathname.endsWith("/models")) {
+      if (req.method === "HEAD") {
+        probeCount++;
+        if (slowProbes) await slowProbes.promise;
+      }
       if (directDown && url.origin === direct) throw new TypeError("network unreachable");
+      if (req.method === "GET" && slowCatalogue) {
+        downloading = true;
+        await slowCatalogue.promise;
+      }
       if (empty) return Response.json({ data: [] });
       const subscription = url.pathname.includes("/subscription/");
       const data = [{ id: shared, providers: url.origin === website ? ["web-only"] : ["other"] }];
@@ -109,7 +121,26 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   const context = { messages: [{ role: "user", content: "OK?", timestamp: 1 }] };
   await session.setModel(get(shared));
   session.setScopedModels([{ model: get(shared) }, { model: cached }]);
-  await session.prompt("pin");
+  // Expire the healthy cache, then hold the probes open until Pi has both
+  // displayed the prompt and submitted the request on its existing route.
+  const clock = Date.now;
+  t.mock.method(Date, "now", () => clock() + 301_000);
+  slowProbes = Promise.withResolvers();
+  let displayed = false;
+  const unsubscribe = session.subscribe((event) => {
+    if (event.type === "message_start" && event.message.role === "user") displayed = true;
+  });
+  const pinPrompt = session.prompt("pin");
+  try {
+    await t.waitFor(() => assert.equal(posts.length, 1), { timeout: 2_000 });
+    assert.equal(probeCount, 2);
+    assert.ok(displayed, "the UI receives the prompt while both host probes are pending");
+  } finally {
+    slowProbes.resolve();
+    slowProbes = undefined;
+    unsubscribe();
+    await pinPrompt;
+  }
   assert.equal(posts[0].url, `${website}/api/v1/chat/completions`);
   assert.equal(posts[0].pin, "web-only");
   assert.equal(posts[0].budget, 1024, "models.json cap is preserved");
@@ -145,28 +176,43 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   await session.prompt("/nano-gpt-subscription off");
   await session.setModel(get(moving));
   directDown = true;
+  slowCatalogue = Promise.withResolvers();
   await session.prompt("lose reply after submission");
   assert.equal(session.messages.at(-1).stopReason, "error");
   assert.equal(posts.length, 5, "Pi's default retries must not replay a POST with an unknown outcome");
   assert.match(session.messages.at(-1).errorMessage, /billing/i);
   assert.equal(posts[4].url, `${direct}/api/v1/chat/completions`);
+  // Recovery starts at idle. Hold the website catalogue open and simulate
+  // the old host accepting chat again before the refresh completes.
+  await t.waitFor(() => assert.ok(downloading), { timeout: 2_000 });
+  directDown = false;
+  const duringRefresh = session.prompt("independent prompt while discovery is pending");
+  try {
+    await t.waitFor(() => assert.equal(posts.length, 6), { timeout: 2_000 });
+    assert.equal(posts[5].url, `${direct}/api/v1/chat/completions`, "old provider remains usable");
+  } finally {
+    slowCatalogue.resolve();
+    slowCatalogue = undefined;
+    await duringRefresh;
+  }
+  await t.waitFor(() => assert.equal(get(moving)?.baseUrl, `${website}/api/v1`), { timeout: 2_000 });
   await session.prompt("new independent prompt");
-  assert.equal(posts.length, 6);
-  assert.equal(posts[5].url, `${website}/api/v1/chat/completions`, "rediscover before the next run");
+  assert.equal(posts.length, 7);
+  assert.equal(posts[6].url, `${website}/api/v1/chat/completions`, "switch only after discovery and the run finish");
 
   const websiteCached = get(moving);
   interruptStream = true;
+  updated = true;
   await session.prompt("broken response stream");
-  assert.equal(posts.length, 7, "a dropped stream may have been billed too");
+  assert.equal(posts.length, 8, "a dropped stream may have been billed too");
   assert.match(session.messages.at(-1).errorMessage, /billing/i);
 
-  directDown = false;
-  updated = true;
+  await t.waitFor(() => assert.equal(get(moving)?.maxTokens, 1024), { timeout: 2_000 });
   await session.prompt("a new run after the direct host returns");
-  assert.equal(posts[7].url, `${website}/api/v1/chat/completions`, "only the website still lists the model");
+  assert.equal(posts[8].url, `${website}/api/v1/chat/completions`, "only the website still lists the model");
   const refreshed = await runtime.completeSimple(websiteCached, context);
   assert.equal(refreshed.stopReason, "stop", refreshed.errorMessage);
-  assert.equal(posts[8].budget, 1024, "scoped model picks up a lower limit even on the same host");
+  assert.equal(posts[9].budget, 1024, "scoped model picks up a lower limit even on the same host");
   assert.ok(Math.abs(refreshed.usage.cost.input - 0.00002) < 1e-12, "use the refreshed catalogue rate");
 
   empty = true;
@@ -174,5 +220,5 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   assert.equal(runtime.getModels("nano-gpt").length, 0);
   const blocked = await runtime.completeSimple(cached, context, { maxRetries: 0 });
   assert.equal(blocked.stopReason, "error");
-  assert.equal(posts.length, 9, "even an empty provider must not fall through to a built-in API via models.json");
+  assert.equal(posts.length, 10, "even an empty provider must not fall through to a built-in API via models.json");
 });

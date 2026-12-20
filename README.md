@@ -37,10 +37,10 @@ at upstream list price — as a pi provider.
 - **Catalogue and metadata:** fetched live from `GET /models?detailed=true` at
   startup, which returns each model's context window, max output, pricing, and
   capabilities ([docs](https://docs.nano-gpt.com/api-reference/endpoint/models)).
-  Malformed rows are ignored. If neither host answers, a curated fallback list
-  is used **only in standard mode**. An empty or entirely paused catalogue
-  stays empty. A small `CURATED` overlay fills values the API omits, such as
-  cache-write pricing for some models.
+  Malformed rows are ignored. If discovery fails at startup or on an explicit
+  mode switch, a curated fallback list is used **only in standard mode**.
+  An empty or entirely paused catalogue stays empty. A small `CURATED` overlay
+  fills values the API omits, such as cache-write pricing for some models.
 - **Output budgets:** the model keeps its advertised output ceiling. If a
   particular route rejects the requested budget, the extension negotiates a
   smaller one for that request only (see [Route-specific output limits](#route-specific-output-limits)).
@@ -153,14 +153,23 @@ are independent of this setting.
 In `auto`, the extension learns reachability from public catalogue requests.
 After one usable catalogue arrives, a slow peer gets a lightweight probe.
 If it responds successfully, it keeps the full 15-second discovery window.
-The extension rechecks on demand before a new NanoGPT agent run or web call, after five
-minutes when both hosts answered or 30 seconds otherwise. A connection failure
-also triggers a check on the next operation. These checks use unauthenticated
-`HEAD /api/v1/models` requests, not paid calls. A change in reachable hosts
-triggers fresh catalogue discovery before inference, so a switch also checks
-model availability, provider pins, limits and prices. In standard mode, if
-discovery fails entirely, curated models prefer a responding host, then the
-last known working host, then the direct host.
+Reachability is cached for five minutes when both hosts answer, or 30 seconds
+otherwise. A connection failure invalidates the cache. Checks use public
+`HEAD /api/v1/models` requests, not paid calls.
+
+**Chat prompts do not wait for automatic checks.** At the start and end of
+a NanoGPT run, pi can recheck hosts in the background. If reachability
+changes, the extension refreshes models, pins, limits and prices while the
+current catalogue stays usable. A ready replacement takes effect between
+runs. If discovery fails entirely, the current catalogue stays in place.
+You only get a routing notification if the selected model changes host,
+becomes unavailable or becomes usable again.
+
+Standalone web tools still check for a reachable host before submitting a
+paid request. Startup and explicit [subscription switches](#billing-modes)
+wait for discovery. In standard mode, if those requests fail, curated models
+prefer a responding host, then the last known working host, then the direct
+host.
 
 **Fallback never replays a submitted request on another host.** A cached
 route can fail between checks. If a chat POST loses its reply or the stream
@@ -259,12 +268,14 @@ The choice persists in `nano-gpt.json` (`"subscriptionOnly":` boolean).
 /nano-gpt-subscription        # status + interactive picker
 ```
 
-Switching refreshes the catalogue without `/reload`. New chat requests are
-blocked during the refresh. Pi's scoped models use the current route even if
-selected before the switch. If a model is absent from the new catalogue, its
-requests are blocked until you choose an available model with `/model`. If
-neither host answers in subscription mode, inference stays blocked; retry with
-`/reload`. A switch cannot cancel charges for requests already submitted.
+Switching refreshes the catalogue without `/reload`. Unlike automatic host
+checks, an explicit switch cancels any background refresh and blocks new
+chat requests until the new mode's catalogue is ready. Pi's scoped models
+use the current route even if selected before the switch. If a model is
+absent from the new catalogue, its requests are blocked until you choose
+an available model with `/model`. If neither host answers in subscription
+mode, inference stays blocked; retry with `/reload`. A switch cannot cancel
+charges for requests already submitted.
 
 These checks apply to models registered by this extension. Use pi's
 `modelOverrides` for custom limits rather than redefining the provider's API

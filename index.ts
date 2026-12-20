@@ -1009,8 +1009,23 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // the user specifies their own rates. Track catalogue rates across refreshes
   // without retaining old registrations or overwriting such custom pricing.
   const catalogueRates = new WeakSet<Model<Api>["cost"]>();
-  let generation = 0;
-  let active: { catalogue: Catalogue; detail: string; blocked: Set<string>; warning: boolean } | undefined;
+  let active: {
+    catalogue: Catalogue;
+    detail: string;
+    blocked: Set<string>;
+    warning: boolean;
+    hostFor(id: string): ApiHost | undefined;
+  } | undefined;
+  let refresh: AbortController | undefined;
+  let pending: Catalogue | undefined;
+
+  // A mode or routing edit supersedes both unfinished discovery and a result
+  // waiting for the current run to settle. Never revive either after /reload.
+  function cancelRefresh() {
+    refresh?.abort();
+    refresh = undefined;
+    pending = undefined;
+  }
 
   // Re-select from cached host records when a pin changes. Each provider owns
   // its own route and budget maps, including while a rejection is in flight.
@@ -1029,7 +1044,10 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     }
     const routes = [...selected.values()];
     const detail = describeCatalogue(catalogue, routes);
-    const registration = { catalogue, detail, blocked, warning: !sources.length || !candidates.size };
+    const registration = {
+      catalogue, detail, blocked, warning: !sources.length || !candidates.size,
+      hostFor: (id: string) => blocked.has(id) ? undefined : selected.get(id)?.host,
+    };
     const base = baseUrlFor(catalogue.preferred, subscription);
     const chatModels = routes.map(({ remote, host, price }) => ({
       ...buildModel(remote, price),
@@ -1093,12 +1111,10 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     return registration;
   }
 
-  async function registerProviderForMode(subscription: boolean) {
-    const request = ++generation;
-    active = undefined; // don't use the old billing route during discovery
-    const scan = await hosts.discover(subscription, isRemoteModel);
+  async function loadCatalogue(subscription: boolean, signal: AbortSignal): Promise<Catalogue | undefined> {
+    const scan = await hosts.discover(subscription, isRemoteModel, signal);
+    if (signal.aborted) return;
     const { sources } = scan;
-    if (request !== generation) return;
     // An empty or all-paused response is not an outage. Never guess which
     // models are subscription-included, even if neither host responds.
     const fallback = !subscription && !sources.length;
@@ -1114,7 +1130,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
           // provider lists without querying all the unpinned models.
           const needsPrice = isClaudeModel(id) && (choice === choices[0] || !!pin);
           if (!needsPrice && (!pin || choice.providerIds)) continue;
-          lookups.push(discoverProviders(id, choice.host).then((result) => {
+          lookups.push(discoverProviders(id, choice.host, signal).then((result) => {
             if (result.kind !== "ok") return;
             if (needsPrice) choice.price = result.discovery.defaultPrice;
             choice.providerIds = availableProviders(result).map((row) => row.provider);
@@ -1123,8 +1139,20 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       }
       await Promise.all(lookups);
     }
-    if (request !== generation) return;
-    return publish({ subscription, ...scan, candidates });
+    return { subscription, ...scan, candidates };
+  }
+
+  // Startup and explicit billing switches must finish discovery before the
+  // first request in the new mode. A superseded switch can never publish.
+  async function registerProviderForMode(subscription: boolean) {
+    cancelRefresh();
+    active = undefined;
+    refresh = new AbortController();
+    const { signal } = refresh;
+    const catalogue = await loadCatalogue(subscription, signal);
+    if (signal.aborted || !catalogue) return;
+    refresh = undefined;
+    return publish(catalogue);
   }
 
   if (!keyMissing) await registerProviderForMode(subscriptionOnly);
@@ -1186,19 +1214,57 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     ctx.ui.setStatus(STATUS_KEY, themed);
   };
 
-  // Only switch inference routes between independent runs. A failed POST
-  // invalidates the reachability cache, never triggers a replay. Re-discover
-  // rather than merely rewriting URLs: models, prices and pins can differ.
-  pi.on("before_agent_start", async (_event, ctx) => {
+  // A background refresh must not withdraw a route between payload creation
+  // and submission, or during budget recovery. Publish only between runs.
+  function publishPending(ctx: ExtensionContext) {
+    if (!pending || !active) return;
     const previous = active;
-    if (!previous || ctx.model?.provider !== PROVIDER_ID) return;
-    const changed = await hosts.changed(previous.catalogue.sources, ctx.signal);
-    if (!changed || ctx.signal?.aborted || active !== previous) return;
-    const result = await registerProviderForMode(subscriptionOnly);
-    if (!result || active !== result) return;
+    const next = pending;
+    pending = undefined;
+    const model = ctx.model;
+    const result = publish(next);
+    if (!result || model?.provider !== PROVIDER_ID) return;
     updateStatus(ctx);
-    if (ctx.hasUI) ctx.ui.notify(`[nano-gpt] Hosts changed: ${result.detail}`, result.warning ? "warning" : "info");
-  });
+    const from = previous.hostFor(model.id);
+    const to = result.hostFor(model.id);
+    if (!ctx.hasUI || from === to) return;
+    const change = to ? `now served via ${new URL(to).host}`
+      : result.blocked.has(model.id) ? "saved provider unavailable; change or clear it with /nano-gpt-provider"
+      : "no longer available; choose a model with /model";
+    ctx.ui.notify(`[nano-gpt] ${model.id}: ${change}`, to ? "info" : "warning");
+  }
+
+  async function refreshInBackground(ctx: ExtensionContext) {
+    const previous = active;
+    if (!previous || refresh || pending || hosts.origins.length === 1 || ctx.model?.provider !== PROVIDER_ID) return;
+    refresh = new AbortController();
+    const { signal } = refresh;
+    try {
+      const changed = await hosts.changed(previous.catalogue.sources, signal);
+      if (!changed || signal.aborted) return;
+      const next = await loadCatalogue(previous.catalogue.subscription, signal);
+      // Never replace a working catalogue with curated guesses or an outage.
+      // A successfully fetched empty/paused catalogue is still authoritative.
+      if (signal.aborted || active !== previous || !next?.sources.length) return;
+      pending = next;
+      if (ctx.isIdle()) publishPending(ctx);
+    } catch {
+      // Best effort only. A cancelled or failed check must not fail a prompt.
+    } finally {
+      if (refresh?.signal === signal) refresh = undefined;
+    }
+  }
+
+  // Pi awaits lifecycle handlers before displaying a prompt. Never return a
+  // network promise here. Also check after a run, so a lost reply can trigger
+  // recovery while the user is idle, without replaying the submitted request.
+  function betweenRuns(ctx: ExtensionContext): void {
+    publishPending(ctx);
+    void refreshInBackground(ctx);
+  }
+  pi.on("before_agent_start", (_event, ctx) => betweenRuns(ctx));
+  pi.on("agent_settled", (_event, ctx) => betweenRuns(ctx));
+  pi.on("session_shutdown", cancelRefresh);
 
   // Per-model routing writes: re-read the file and merge so entries changed on
   // disk after startup (hand edits, another pi instance) survive; only the
@@ -1209,7 +1275,10 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     if (pref) routing[modelId] = pref;
     else delete routing[modelId];
     routingPrefs = routing;
-    if (active) publish(active.catalogue);
+    if (active) {
+      cancelRefresh();
+      publish(active.catalogue);
+    }
     updateStatus(ctx);
     if (savePersistedConfig({ routing })) return true;
     ctx.ui.notify(`[nano-gpt] could not write routing prefs to ${KEY_FILE}`, "warning");
@@ -1505,6 +1574,8 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         ctx.ui.notify("[nano-gpt] model not in the current catalogue — wait for refresh or select another model", "warning");
         return;
       }
+      // Don't let an idle refresh invalidate the picker while it is open.
+      cancelRefresh();
       // Merge selectable upstreams in host preference order, just as for
       // models. A provider exposed only on the website must remain pinnable.
       const results = await Promise.all(choices.map((m) => discoverProviders(model.id, m.host)));
@@ -1627,6 +1698,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       // Setting a suffix clears any pin and restores the default host.
       const route = registration?.catalogue.candidates.get(model.id)?.[0];
       if (!route || subscriptionOnly) return;
+      cancelRefresh();
       const result = await discoverProviders(model.id, route.host);
       if (active !== registration) return;
       if (result.kind === "ok" && !result.discovery.supportsProviderSelection) {

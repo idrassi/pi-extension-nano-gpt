@@ -89,11 +89,13 @@ export class ApiHosts {
   }
 
   async discover<T extends { available?: boolean }>(
-    subscription: boolean, valid: (row: unknown) => row is T,
+    subscription: boolean, valid: (row: unknown) => row is T, parentSignal?: AbortSignal,
   ): Promise<HostDiscovery<T>> {
     const scan = ++this.scan;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(DISCOVERY_MS)]);
+    const signals = [controller.signal, AbortSignal.timeout(DISCOVERY_MS)];
+    if (parentSignal) signals.push(parentSignal);
+    const signal = AbortSignal.any(signals);
     let checkPeer: ReturnType<typeof setTimeout> | undefined;
     try {
       const results = await Promise.all(this.origins.map(async (host) => {
@@ -102,7 +104,7 @@ export class ApiHosts {
         // have a usable catalogue, cut the wait short only if the slow peer
         // also fails a lightweight reachability probe.
         const peer = this.origins.find((other) => other !== host);
-        if (peer && "models" in result && result.models.some((m) => m.available !== false)) {
+        if (peer && !signal.aborted && "models" in result && result.models.some((m) => m.available !== false)) {
           checkPeer ??= setTimeout(async () => {
             if (!await probe(peer, signal)) controller.abort();
           }, SLOW_PEER_MS);
@@ -120,7 +122,9 @@ export class ApiHosts {
       const offline = results.every((r) => "reached" in r && !r.reached);
       // A broken detailed catalogue is not proof that web tools are offline.
       // Check the public, non-detailed endpoint before blocking them.
-      if (scan === this.scan) this.remember(sources.map((s) => s.host), !sources.length && !offline);
+      if (!parentSignal?.aborted && scan === this.scan) {
+        this.remember(sources.map((s) => s.host), !sources.length && !offline);
+      }
       return { sources, preferred, detail: offline ? `${detail}. ${CONNECTIVITY_HINT}` : detail };
     } finally {
       clearTimeout(checkPeer);

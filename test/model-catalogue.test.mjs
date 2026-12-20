@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { chatSdk } from "../test-support/chat-sdk.mjs";
 
 // NanoGPT's two API hosts are not aliases: during rollouts each lists models the
@@ -142,7 +143,7 @@ async function start(t, respond = () => undefined, config = {}) {
 
   const ctx = (model, hasUI = false) => {
     const notices = [];
-    return { notices, ctx: { hasUI, mode: "rpc", model, ui: { notify: (message) => notices.push(message), setStatus() {} } } };
+    return { notices, ctx: { hasUI, mode: "rpc", model, isIdle: () => true, ui: { notify: (message) => notices.push(message), setStatus() {} } } };
   };
   const startupNotice = async () => {
     const { notices, ctx: c } = ctx(undefined, true);
@@ -387,7 +388,12 @@ test("auto rechecks host access between runs and never silently drops a pin duri
     return Response.json({ data: [{ ...row, providers: direct ? ["pinned"] : ["unrelated"] }] });
   }, { apiHost: "auto", routing: { [conflict]: { provider: "pinned" } } });
   const old = providers[0].getModels()[0];
-  const run = (model = old) => handlers.get("before_agent_start")({}, ctx(model).ctx);
+  const selected = ctx(old, true);
+  const run = async (model = old) => {
+    selected.ctx.model = model;
+    assert.equal(handlers.get("before_agent_start")({}, selected.ctx), undefined);
+    await setImmediate(); // let the mocked background I/O finish
+  };
   await run();
   assert.equal(requests.length, 2, "no added probes on a warm cache");
   now += 300_000;
@@ -396,6 +402,7 @@ test("auto rechecks host access between runs and never silently drops a pin duri
   assert.equal(requests.length, 2, "other model providers do not trigger probes");
   await run();
   assert.equal(providers.at(-1).getModels()[0].cost.input, 0.08);
+  assert.match(selected.notices[0], /saved provider unavailable/);
   assert.throws(() => providers.at(-1).streamSimple(old, {}), /Cannot verify the saved provider/);
   directDown = false;
   now += 30_000;
@@ -404,6 +411,149 @@ test("auto rechecks host access between runs and never silently drops a pin duri
   assert.equal(restored.baseUrl, paygo(DIRECT));
   assert.equal(restored.cost.input, 0.0387);
   assert.equal(providers.length, 3);
+  assert.equal(selected.notices.length, 2);
+  assert.match(selected.notices[1], /now served via api\.nano-gpt\.com/);
+});
+
+test("automatic refresh is single-flight, nonblocking, and only publishes between runs", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const probe = Promise.withResolvers();
+  const catalogue = Promise.withResolvers();
+  const metadata = Promise.withResolvers();
+  let down = false;
+  const { providers, handlers, requests, ctx } = await start(t, async (url, init) => {
+    if (down) {
+      if (url.origin === DIRECT) throw new TypeError("offline");
+      if (init.method === "HEAD") {
+        await probe.promise;
+        return new Response(null);
+      }
+      if (url.pathname.endsWith("/providers")) await metadata.promise;
+      else await catalogue.promise;
+    }
+    if (!url.pathname.endsWith("/providers")) return Response.json({ data: [haiku] });
+  });
+  const selected = ctx(providers[0].getModels()[0], true);
+  let idle = false;
+  selected.ctx.isIdle = () => idle;
+  const begin = () => handlers.get("before_agent_start")({}, selected.ctx);
+  const settle = () => handlers.get("agent_settled")({}, selected.ctx);
+  down = true;
+  now += 300_000;
+  assert.equal(begin(), undefined, "no promise for Pi to await");
+  await setImmediate();
+  assert.equal(requests.filter((url) => url.endsWith("/models")).length, 2);
+  idle = true;
+  assert.equal(settle(), undefined);
+  idle = false;
+  assert.equal(begin(), undefined, "another prompt can start during the probes");
+  assert.equal(requests.filter((url) => url.endsWith("/models")).length, 2);
+  probe.resolve();
+  await setImmediate();
+  assert.equal(requests.filter((url) => url.endsWith("?detailed=true")).length, 4);
+  assert.equal(providers.length, 1);
+  catalogue.resolve();
+  await setImmediate();
+  assert.equal(requests.at(-1), providerUrl(WEBSITE, haiku.id));
+  assert.equal(providers.length, 1, "the old catalogue stays in place through metadata lookups");
+  metadata.resolve();
+  await setImmediate();
+  assert.equal(providers.length, 1, "do not withdraw a route in the middle of a run");
+  assert.deepEqual(selected.notices, []);
+  idle = true;
+  settle();
+  assert.equal(providers.length, 2);
+  assert.equal(providers[1].getModels()[0].baseUrl, paygo(WEBSITE));
+  assert.deepEqual(selected.notices, [`[nano-gpt] ${haiku.id}: now served via nano-gpt.com`]);
+});
+
+test("an outage cannot replace a working catalogue with guesses; unrelated host changes are silent", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let phase = "startup";
+  const { providers, handlers, ctx } = await start(t, (url, init) => {
+    if (phase !== "startup" && url.origin === WEBSITE) throw new Error("offline");
+    if (init.method === "HEAD") return new Response(null);
+    if (phase === "outage") throw new Error("discovery unavailable");
+    return Response.json({ data: url.origin === DIRECT ? [mimo] : [flash] });
+  });
+  const selected = ctx(byId(providers[0].getModels())[mimo.id], true);
+  for (const state of ["outage", "direct only"]) {
+    phase = state;
+    now += 300_000;
+    handlers.get("agent_settled")({}, selected.ctx);
+    await setImmediate();
+    assert.equal(providers.length, state === "outage" ? 1 : 2);
+    assert.deepEqual(selected.notices, []);
+  }
+  assert.deepEqual(providers[1].getModels().map((m) => m.id), [mimo.id]);
+});
+
+for (const action of ["subscription", "shutdown"]) {
+  test(`${action} cancels a pending automatic catalogue fetch and ignores its late answer`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const slow = Promise.withResolvers();
+    const subscriptionReply = Promise.withResolvers();
+    let checking = false;
+    let backgroundSignal;
+    const { providers, handlers, commands, ctx } = await start(t, async (url, init) => {
+      if (url.pathname.includes("/subscription/")) {
+        await subscriptionReply.promise;
+        return Response.json({ data: [mimo] });
+      }
+      if (checking) {
+        if (url.origin === DIRECT) throw new Error("offline");
+        if (init.method === "HEAD") return new Response(null);
+        backgroundSignal = init.signal;
+        await slow.promise; // simulate a late reply even after cancellation
+      }
+      return Response.json({ data: [mimo] });
+    });
+    const selected = ctx(providers[0].getModels()[0], true);
+    checking = true;
+    now += 300_000;
+    handlers.get("before_agent_start")({}, selected.ctx);
+    await setImmediate();
+    assert.equal(backgroundSignal.aborted, false);
+    if (action === "subscription") {
+      const switching = commands.get("nano-gpt-subscription").handler("on", selected.ctx);
+      assert.throws(() => providers[0].streamSimple(selected.ctx.model, {}), /refreshing/);
+      subscriptionReply.resolve();
+      await switching;
+      assert.equal(providers[1].getModels()[0].baseUrl, subscription(DIRECT));
+    } else handlers.get("session_shutdown")({ reason: "reload" }, selected.ctx);
+    assert.equal(backgroundSignal.aborted, true);
+    slow.resolve();
+    await setImmediate();
+    assert.equal(providers.length, action === "subscription" ? 2 : 1);
+    assert.ok(!selected.notices.some((notice) => notice.includes("now served via")));
+  });
+}
+
+test("a finished refresh waiting for idle cannot undo a subscription switch", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let directDown = false;
+  const { providers, handlers, commands, ctx, requests } = await start(t, (url) => {
+    if (directDown && url.origin === DIRECT) throw new Error("offline");
+    return Response.json({ data: [mimo] });
+  });
+  const selected = ctx(providers[0].getModels()[0], true);
+  selected.ctx.isIdle = () => false;
+  now += 300_000;
+  directDown = true;
+  handlers.get("before_agent_start")({}, selected.ctx);
+  await setImmediate();
+  assert.equal(requests.length, 6, "two startup requests, two probes and two refresh requests");
+  assert.equal(providers.length, 1, "the standard-mode update is pending");
+  await commands.get("nano-gpt-subscription").handler("on", selected.ctx);
+  selected.ctx.isIdle = () => true;
+  handlers.get("agent_settled")({}, selected.ctx);
+  await setImmediate();
+  assert.equal(providers.length, 2);
+  assert.equal(providers.at(-1).getModels()[0].baseUrl, subscription(WEBSITE));
 });
 
 test("empty and all-paused catalogues never resurrect curated models", async (t) => {
