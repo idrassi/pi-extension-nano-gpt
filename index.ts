@@ -12,8 +12,8 @@
  *   - Models list:      GET  /models            (public, no auth)
  *   - Auth:             "Authorization: Bearer <key>"
  *
- * By default GET /models?detailed=true is fetched from both API hosts
- * at startup and merged (one entry per id), so it stays current while NanoGPT
+ * GET /models?detailed=true is fetched from both API hosts by default and
+ * cached across launches. The catalogues are merged by id while NanoGPT
  * rolls models out one host at a time. The detailed endpoint returns each
  * model's context_length, max_output_tokens, pricing, and capabilities directly
  * (https://docs.nano-gpt.com/api-reference/endpoint/models), so those are taken
@@ -102,13 +102,18 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
-import { withBudgetRecovery, type BudgetMetadata } from "./chat-budget.ts";
+import { withBudgetRecovery } from "./chat-budget.ts";
 import {
-  ApiHosts, baseUrlFor, NANO_BASE_URLS, WEBSITE_HOST,
+  ApiHosts, baseUrlFor, DISCOVERY_RETRY_MS, NANO_BASE_URLS, WEBSITE_HOST,
   type ApiHost, type HostCatalogue, type HostDiscovery, type HostMode,
 } from "./api-hosts.ts";
+import {
+  CatalogueCache, isRemoteModel, providerInfo, publicPrice, refreshAt,
+  type ProviderDefaultPrice, type RemoteModel, type Snapshot,
+} from "./catalogue-cache.ts";
 import { registerWebTools } from "./web-tools.ts";
 import { resolveWebApiKey } from "./web-auth.ts";
+import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -274,88 +279,6 @@ function buildThinkingLevelMap(efforts?: string[]): ThinkingLevelMap | undefined
 }
 
 // ---- Model catalogue fetch -------------------------------------------------
-// GET /models?detailed=true returns the OpenAI-basic fields plus, per model,
-// context_length, max_output_tokens, pricing, capabilities, etc. All enhanced
-// fields are optional (absent in basic mode or when unknown for a model).
-// See https://docs.nano-gpt.com/api-reference/endpoint/models.
-interface RemotePricing {
-  prompt?: number; // per 1M tokens, USD
-  completion?: number; // per 1M tokens, USD
-  cacheReadInputPer1kTokens?: number; // per 1K tokens, USD (NOTE: per-1k!)
-  cacheWriteInputPer1kTokens?: number; // per 1K tokens, USD (NOTE: per-1k!)
-  currency?: string;
-  unit?: string;
-}
-
-// GET /api/models/:id/providers reports long-context rates that
-// /models?detailed=true omits. Rates here are per 1K tokens. The threshold is
-// the prompt length above which the whole request uses the higher rates.
-interface ProviderDefaultPrice {
-  inputPer1kTokens?: number;
-  outputPer1kTokens?: number;
-  cacheReadInputPer1kTokens?: number;
-  cacheWriteInputPer1kTokens?: number;
-  inputPer1kTokensAboveFirstThreshold?: number;
-  outputPer1kTokensAboveFirstThreshold?: number;
-  cacheReadInputPer1kTokensAboveFirstThreshold?: number;
-  cacheWriteInputPer1kTokensAboveFirstThreshold?: number;
-  firstContextThresholdTokens?: number;
-}
-
-interface RemoteCapabilities {
-  vision?: boolean;
-  video_input?: boolean;
-  audio_input?: boolean;
-  reasoning?: boolean;
-  tool_calling?: boolean;
-  parallel_tool_calls?: boolean;
-  structured_output?: boolean;
-  pdf_upload?: boolean;
-}
-
-interface RemoteArchitecture {
-  modality?: string;
-  input_modalities?: string[];
-  output_modalities?: string[];
-}
-
-interface RemoteModel extends BudgetMetadata {
-  object?: string;
-  created?: number;
-  owned_by?: string;
-  available?: boolean; // false marks a paused entry; the docs say to exclude these
-  // Enhanced (detailed=true) fields — all optional.
-  name?: string;
-  description?: string;
-  context_length?: number | null; // max input tokens (null if unknown)
-  architecture?: RemoteArchitecture;
-  capabilities?: RemoteCapabilities;
-  reasoning_efforts?: string[];
-  providers?: string[];
-  pricing?: RemotePricing;
-  open_weights?: boolean;
-  icon_url?: string;
-  category?: string;
-}
-
-// Ignore a malformed row before it can displace a usable copy from the other
-// host. Validate the fields consumed by model construction, not unknown extras.
-function isRemoteModel(value: unknown): value is RemoteModel {
-  if (!value || typeof value !== "object") return false;
-  const m = value as RemoteModel;
-  const strings = (v: unknown) => v == null || (Array.isArray(v) && v.every((s) => typeof s === "string"));
-  const limit = (n?: number | null) => n == null || (Number.isSafeInteger(n) && n > 0);
-  const p = m.pricing;
-  return typeof m.id === "string" && !!m.id.trim() &&
-    (m.available === undefined || typeof m.available === "boolean") &&
-    (m.name == null || typeof m.name === "string") &&
-    limit(m.context_length) && limit(m.max_output_tokens) &&
-    strings(m.reasoning_efforts) && strings(m.architecture?.input_modalities) && strings(m.providers) &&
-    (p == null || (typeof p === "object" && !Array.isArray(p) &&
-      [p.prompt, p.completion, p.cacheReadInputPer1kTokens, p.cacheWriteInputPer1kTokens]
-        .every((n) => n == null || (Number.isFinite(n) && n >= 0))));
-}
-
 // Keep the other host's record too: a pin can change the serving host and
 // therefore its limits and prices without a catalogue refetch.
 interface ServedModel {
@@ -368,6 +291,9 @@ interface ServedModel {
 interface Catalogue extends HostDiscovery<RemoteModel> {
   subscription: boolean;
   candidates: Map<string, ServedModel[]>;
+  generation?: string;
+  refreshAt?: number;
+  cached?: boolean;
 }
 
 function mergeCatalogues(catalogues: readonly HostCatalogue<RemoteModel>[]): Map<string, ServedModel[]> {
@@ -915,14 +841,15 @@ async function discoverProviders(
     }
     const rows = Array.isArray(payload.providers)
       ? payload.providers.filter(
-          (p): p is ProviderRow => !!p && typeof (p as ProviderRow).provider === "string",
+          (p): p is ProviderRow => !!p && typeof p.provider === "string" && !!p.provider.trim() &&
+            (p.available === undefined || typeof p.available === "boolean"),
         )
       : [];
     return {
       kind: "ok",
       discovery: {
         supportsProviderSelection: payload.supportsProviderSelection === true,
-        rows, defaultPrice: payload.defaultPrice,
+        rows, defaultPrice: publicPrice(payload.defaultPrice),
       },
     };
   } catch (error) {
@@ -1111,51 +1038,103 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     return registration;
   }
 
-  async function loadCatalogue(subscription: boolean, signal: AbortSignal): Promise<Catalogue | undefined> {
-    const scan = await hosts.discover(subscription, isRemoteModel, signal);
-    if (signal.aborted) return;
-    const { sources } = scan;
-    // An empty or all-paused response is not an outage. Never guess which
-    // models are subscription-included, even if neither host responds.
-    const fallback = !subscription && !sources.length;
-    const candidates = mergeCatalogues(fallback
-      ? [{ host: scan.preferred, models: CURATED_BASES.map((id) => ({ id })) }]
-      : sources);
-    if (!fallback) {
-      const lookups: Promise<void>[] = [];
-      for (const [id, choices] of candidates) {
-        const pin = subscription ? undefined : routingPrefs[id]?.provider;
-        for (const choice of choices) {
-          // Only Claude needs extra pricing. For saved pins, fill in missing
-          // provider lists without querying all the unpinned models.
-          const needsPrice = isClaudeModel(id) && (choice === choices[0] || !!pin);
-          if (!needsPrice && (!pin || choice.providerIds)) continue;
-          lookups.push(discoverProviders(id, choice.host, signal).then((result) => {
-            if (result.kind !== "ok") return;
-            if (needsPrice) choice.price = result.discovery.defaultPrice;
-            choice.providerIds = availableProviders(result).map((row) => row.provider);
-          }));
+  // Apply this process's routing to public records, never the reverse. A new
+  // pin may require a previously unneeded lookup on a second host, but not a
+  // repeat of every Claude pricing request.
+  function prepare(data: Snapshot, subscription: boolean) {
+    const candidates = mergeCatalogues(data.sources);
+    const missing: ServedModel[] = [];
+    for (const [id, choices] of candidates) {
+      const pin = !subscription && routingPrefs[id]?.provider;
+      for (const choice of choices) {
+        const needsPrice = isClaudeModel(id) && (choice === choices[0] || !!pin);
+        if (!needsPrice && (!pin || choice.providerIds)) continue;
+        const info = data.metadata.get(choice.remote);
+        if (info === undefined) missing.push(choice);
+        else if (info) {
+          if (needsPrice) choice.price = info.price;
+          choice.providerIds = info.providerIds;
         }
       }
-      await Promise.all(lookups);
     }
-    return { subscription, ...scan, candidates };
+    return { candidates, missing };
   }
 
-  // Startup and explicit billing switches must finish discovery before the
+  async function loadCatalogue(subscription: boolean, signal: AbortSignal,
+    reason: "startup" | "switch" | Catalogue): Promise<Catalogue | undefined> {
+    const cache = new CatalogueCache(CONFIG_DIR, hosts.origins, subscription);
+    const loaded = (data: Snapshot, candidates: Catalogue["candidates"], scan?: HostDiscovery<RemoteModel>): Catalogue => ({
+      subscription, candidates, generation: data.generation, refreshAt: refreshAt(data, hosts.origins.length),
+      cached: !scan, ...(scan ?? hosts.restore(data.sources, data.fetchedAt)),
+    });
+    const initial = typeof reason === "string" ? cache.read() : undefined;
+    if (reason === "startup" && initial) {
+      const { candidates, missing } = prepare(initial, subscription);
+      if (!missing.length) return loaded(initial, candidates);
+    }
+
+    // Explicit switches and host changes require a new scan. A concurrent
+    // refresh can satisfy that requirement, even if it finished before we
+    // acquired the lock. Never republish a failed scan as a cached result.
+    const previous = typeof reason === "string" ? initial?.generation : reason.generation;
+    const result = await cache.refresh(signal, async (current, save, waited) => {
+      const newer = current && current.generation !== previous && refreshAt(current, hosts.origins.length) > Date.now();
+      const shared = reason === "startup" || newer ? current : undefined;
+      // A waiter whose leader didn't publish shouldn't start another
+      // discovery budget. Treat this like any other failed discovery.
+      const scan = shared || waited ? undefined : await hosts.discover(subscription, isRemoteModel, signal);
+      if (signal.aborted) return;
+      if (!shared && !scan?.sources.length) {
+        if (reason === "switch") save(undefined);
+        return scan && unavailable(scan);
+      }
+      const data: Snapshot = shared ?? {
+        sources: scan!.sources, generation: randomUUID(), fetchedAt: Date.now(), metadata: new Map(),
+      };
+      const { candidates, missing } = prepare(data, subscription);
+      await Promise.all(missing.map(async (choice) => {
+        const result = await discoverProviders(choice.remote.id, choice.host, signal);
+        const info = result.kind === "ok"
+          ? providerInfo(availableProviders(result).map((row) => row.provider),
+            isClaudeModel(choice.remote.id) ? result.discovery.defaultPrice : undefined) : null;
+        data.metadata.set(choice.remote, info);
+        if (info) {
+          choice.price = info.price;
+          choice.providerIds = info.providerIds;
+        }
+      }));
+      if (signal.aborted) return;
+      if (scan || missing.length) save(data);
+      return loaded(data, candidates, scan);
+    });
+    if (signal.aborted) return;
+    return result ?? unavailable({
+      sources: [], preferred: hosts.fallbackHost, detail: "shared catalogue refresh unavailable",
+    });
+
+    function unavailable(scan: HostDiscovery<RemoteModel>): Catalogue {
+      // No successful host is different from an empty/all-paused list.
+      // Never guess subscription eligibility or persist curated guesses.
+      const candidates = mergeCatalogues(subscription ? []
+        : [{ host: scan.preferred, models: CURATED_BASES.map((id) => ({ id })) }]);
+      return { subscription, ...scan, candidates };
+    }
+  }
+
+  // The initial registration and explicit switches must be ready before the
   // first request in the new mode. A superseded switch can never publish.
-  async function registerProviderForMode(subscription: boolean) {
+  async function registerProviderForMode(subscription: boolean, reason: "startup" | "switch") {
     cancelRefresh();
     active = undefined;
     refresh = new AbortController();
     const { signal } = refresh;
-    const catalogue = await loadCatalogue(subscription, signal);
+    const catalogue = await loadCatalogue(subscription, signal, reason);
     if (signal.aborted || !catalogue) return;
     refresh = undefined;
     return publish(catalogue);
   }
 
-  if (!keyMissing) await registerProviderForMode(subscriptionOnly);
+  if (!keyMissing) await registerProviderForMode(subscriptionOnly, "startup");
 
   // Standalone, separately billed tools work with any active model. Resolve
   // Pi's current NanoGPT inference credential (including /login/runtime keys),
@@ -1234,18 +1213,32 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     ctx.ui.notify(`[nano-gpt] ${model.id}: ${change}`, to ? "info" : "warning");
   }
 
-  async function refreshInBackground(ctx: ExtensionContext) {
+  async function refreshInBackground(ctx: ExtensionContext, start?: string) {
     const previous = active;
-    if (!previous || refresh || pending || hosts.origins.length === 1 || ctx.model?.provider !== PROVIDER_ID) return;
+    if (!previous || refresh || pending) return;
+    const catalogue = previous.catalogue;
+    const due = catalogue.refreshAt !== undefined && Date.now() >= catalogue.refreshAt;
+    if (start) {
+      if (!due && !(start === "reload" && catalogue.cached)) return;
+    } else if (ctx.model?.provider !== PROVIDER_ID || (!due && hosts.origins.length === 1)) return;
     refresh = new AbortController();
     const { signal } = refresh;
     try {
-      const changed = await hosts.changed(previous.catalogue.sources, signal);
-      if (!changed || signal.aborted) return;
-      const next = await loadCatalogue(previous.catalogue.subscription, signal);
+      // A session starting with an older snapshot already needs a full
+      // scan; don't make every subagent probe both hosts first.
+      if (!start) {
+        const changed = await hosts.changed(catalogue.sources, signal);
+        if (!changed && !due) return;
+      }
+      if (signal.aborted) return;
+      const next = await loadCatalogue(catalogue.subscription, signal, catalogue);
       // Never replace a working catalogue with curated guesses or an outage.
       // A successfully fetched empty/paused catalogue is still authoritative.
-      if (signal.aborted || active !== previous || !next?.sources.length) return;
+      if (signal.aborted || active !== previous) return;
+      if (!next?.sources.length) {
+        catalogue.refreshAt = Date.now() + DISCOVERY_RETRY_MS;
+        return;
+      }
       pending = next;
       if (ctx.isIdle()) publishPending(ctx);
     } catch {
@@ -1355,7 +1348,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         `[nano-gpt] subscription catalogue ${next ? "ON" : "OFF"} — refreshing from ${hosts.origins.map((host) => new URL(host).host).join(" and ")}...`,
         "info",
       );
-      const result = await registerProviderForMode(next);
+      const result = await registerProviderForMode(next, "switch");
       if (!result || active !== result) return; // superseded by another switch
       updateStatus(ctx);
       ctx.ui.notify(
@@ -1770,6 +1763,9 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // Surface setup status in the TUI on startup/reload, and refresh the footer
   // routing indicator for the restored model.
   pi.on("session_start", (event, ctx) => {
+    // The factory also runs for --list-models, sometimes without a session
+    // or a shutdown event. Start background work only in a live session.
+    void refreshInBackground(ctx, event.reason);
     updateStatus(ctx);
     if (!ctx.hasUI) return;
     if (event.reason !== "startup" && event.reason !== "reload") return;

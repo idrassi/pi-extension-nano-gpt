@@ -12,8 +12,8 @@ export const NANO_BASE_URLS = new Set(HOSTS.flatMap((host) => [baseUrlFor(host, 
 const DISCOVERY_MS = 15_000;
 const SLOW_PEER_MS = 2_000;
 const PROBE_MS = 4_000;
-const FRESH_MS = 5 * 60_000;
-const DEGRADED_MS = 30_000;
+export const DISCOVERY_FRESH_MS = 5 * 60_000;
+export const DISCOVERY_RETRY_MS = 30_000;
 const CONNECTIVITY_HINT = "Check DNS and network access. IPv6-only networks may require DNS64/NAT64 or a proxy with IPv4 access.";
 
 export interface HostCatalogue<T> {
@@ -77,10 +77,23 @@ export class ApiHosts {
     this.origins = mode === "auto" ? HOSTS : [mode === "direct" ? DIRECT_HOST : WEBSITE_HOST];
   }
 
-  private remember(online: ApiHost[], verifyWeb = false) {
-    const ttl = online.length === this.origins.length ? FRESH_MS : DEGRADED_MS;
-    this.health = { online, expires: Date.now() + ttl, verifyWeb };
+  private remember(online: ApiHost[], verifyWeb = false, at = Date.now()) {
+    const ttl = online.length === this.origins.length ? DISCOVERY_FRESH_MS : DISCOVERY_RETRY_MS;
+    this.health = { online, expires: at + ttl, verifyWeb };
     if (online.length) this.lastGood = online[0];
+  }
+
+  get fallbackHost(): ApiHost {
+    return this.lastGood ?? this.origins[0];
+  }
+
+  // Only successful, policy-checked catalogue sources are persisted. Rebuild
+  // preference and diagnostics, and don't renew reachability on every launch.
+  restore<T extends { available?: boolean }>(sources: HostCatalogue<T>[], fetchedAt: number): HostDiscovery<T> {
+    this.remember(sources.map((s) => s.host), false, fetchedAt);
+    const preferred = sources.find((s) => s.models.some((m) => m.available !== false))?.host ?? sources[0].host;
+    const detail = sources.map((s) => `${new URL(s.host).host} (${s.models.length})`).join(", ");
+    return { sources, preferred, detail: `${detail} [cached]` };
   }
 
   // Only a subsequent, independent operation can use a different host.
@@ -115,7 +128,7 @@ export class ApiHosts {
       // A failed API response still proves connectivity if neither catalogue
       // was usable. For curated models prefer that over a known network failure.
       const preferred = sources.find((s) => s.models.some((m) => m.available !== false))?.host ?? sources[0]?.host
-        ?? results.find((r) => "reached" in r && r.reached)?.host ?? this.lastGood ?? this.origins[0];
+        ?? results.find((r) => "reached" in r && r.reached)?.host ?? this.fallbackHost;
       const detail = results.map((r) =>
         `${new URL(r.host).host} ${"models" in r ? `(${r.models.length})` : r.reason}`,
       ).join(", ");

@@ -34,9 +34,10 @@ at upstream list price — as a pi provider.
   [API host selection](#api-host-selection) for fallback and manual overrides.
 - **Auth:** `Authorization: Bearer <key>`, read from `~/.pi/agent/nano-gpt.json`
   or `NANO_GPT_API_KEY` (see [Add your API key](#add-your-api-key)).
-- **Catalogue and metadata:** fetched live from `GET /models?detailed=true` at
-  startup, which returns each model's context window, max output, pricing, and
-  capabilities ([docs](https://docs.nano-gpt.com/api-reference/endpoint/models)).
+- **Catalogue and metadata:** `GET /models?detailed=true` supplies each model's
+  context window, max output, pricing, and capabilities ([docs](https://docs.nano-gpt.com/api-reference/endpoint/models)).
+  Pi and its subagents reuse a [shared startup snapshot](#catalogue-cache)
+  rather than repeating discovery and pricing lookups on every launch.
   Malformed rows are ignored. If discovery fails at startup or on an explicit
   mode switch, a curated fallback list is used **only in standard mode**.
   An empty or entirely paused catalogue stays empty. A small `CURATED` overlay
@@ -89,7 +90,8 @@ repository, then copy the extension into a subdirectory:
 git clone https://github.com/idrassi/pi-extension-nano-gpt.git
 mkdir -p ~/.pi/agent/extensions/nano-gpt
 cp pi-extension-nano-gpt/index.ts pi-extension-nano-gpt/chat-budget.ts \
-  pi-extension-nano-gpt/api-hosts.ts pi-extension-nano-gpt/web-tools.ts \
+  pi-extension-nano-gpt/api-hosts.ts pi-extension-nano-gpt/catalogue-cache.ts \
+  pi-extension-nano-gpt/web-tools.ts \
   pi-extension-nano-gpt/web-auth.ts pi-extension-nano-gpt/web-output.ts \
   pi-extension-nano-gpt/package.json ~/.pi/agent/extensions/nano-gpt/
 ```
@@ -166,7 +168,7 @@ You only get a routing notification if the selected model changes host,
 becomes unavailable or becomes usable again.
 
 Standalone web tools still check for a reachable host before submitting a
-paid request. Startup and explicit [subscription switches](#billing-modes)
+paid request. Cold startup and explicit [subscription switches](#billing-modes)
 wait for discovery. In standard mode, if those requests fail, curated models
 prefer a responding host, then the last known working host, then the direct
 host.
@@ -177,13 +179,40 @@ breaks, the extension reports uncertain billing and prevents pi's automatic
 transport and agent retries. Check usage before resubmitting. Explicit HTTP
 rejections still follow pi's retry policy and
 [same-host output budget recovery](#route-specific-output-limits).
-Use `/reload` to force fresh discovery.
+Use `/reload` to trigger fresh discovery in the background.
 
 **IPv6-only networks:** neither hostname returned an AAAA record when tested.
 The extension checks actual connectivity rather than assuming IPv6 support
 from a hostname. If neither host resolves or connects, check DNS and routing;
 you may need DNS64/NAT64 or a proxy with IPv4 access. Selecting `website`
 does not provide IPv6 connectivity by itself.
+
+## Catalogue cache
+
+Pi saves successful public discovery results in
+`~/.pi/agent/nano-gpt-catalogue-<host policy>-<mode>.json` (or under
+`PI_CODING_AGENT_DIR`). Each `auto`, `direct` or `website` policy has separate
+`standard` and `subscription` snapshots. The files contain selected public model
+fields, advertised provider IDs, and long-context rates, not API keys,
+management data, routing preferences or prompts. Routes and prices are rebuilt
+from the serving host's records using the current settings. A new pin may need
+an additional public lookup; the provider picker still checks live data.
+
+- A recent snapshot needs no catalogue or pricing requests at startup. After
+  five minutes (30 seconds for a partial scan), Pi can start with it and
+  refresh in the background at session start or between NanoGPT runs, even
+  with a fixed host. A refresh never changes routes mid-run. `--list-models`
+  can use the snapshot but doesn't start a background task.
+- At one hour in standard mode or 15 minutes in subscription mode, the file
+  is too old for startup. Invalid or missing snapshots also require live
+  discovery. A failed fetch never extends the snapshot's lifetime; a successful
+  empty or all-paused list replaces an older list. Explicit mode changes wait
+  for fresh discovery, never falling back to cached subscription eligibility.
+- Processes sharing a writable config directory coordinate cold loads and
+  refreshes with a short-lived `.lock` directory. An abandoned lock expires
+  after 35 seconds. Writes use an atomic rename; if storage is unavailable,
+  the extension can still discover models live. To force a cold start, remove
+  the matching catalogue JSON file before starting Pi.
 
 ## Zero Data Retention routing
 
@@ -679,8 +708,9 @@ sends `xhigh` when you pick `max`. A startup default can be pinned in
 `~/.pi/agent/settings.json` via `defaultThinkingLevel` (e.g. `"max"`) or the
 per-model `modelThinkingLevels` map.
 
-If a newly released model is missing, run `/reload` to refetch the catalogue.
-Opening `/model` alone does not rerun the startup fetch.
+If a newly released model is missing, run `/reload` to start a background
+refresh, then reopen `/model` once it finishes. Opening `/model` alone does
+not trigger discovery.
 
 ## Key resolution and security
 
@@ -714,6 +744,7 @@ billable API calls or verify NanoGPT's server-side spending enforcement.
 
 - `index.ts` — provider registration, preferences, commands, and hooks
 - `api-hosts.ts` — host selection, public catalogue discovery and reachability checks
+- `catalogue-cache.ts` — public metadata validation, shared snapshots and refresh locking
 - `chat-budget.ts` — chat delivery safeguards and request-local output budget recovery
 - `web-tools.ts` — standalone web tool schemas, validation, and API calls
 - `web-auth.ts` — request-time NanoGPT credential resolution through pi
@@ -721,6 +752,7 @@ billable API calls or verify NanoGPT's server-side spending enforcement.
 - `package.json` — pi extension manifest and check script (no npm dependencies)
 - `test/api-hosts.test.mjs` — reachability, recovery and web submission safety
 - `test/model-catalogue.test.mjs` — dual-host discovery, pins and catalogue switching
+- `test/catalogue-cache.test.mjs` — offline startup, expiry, failure and cross-process refresh tests
 - `test/model-routing-runtime.test.mjs` — scoped model switching and route safety in pi
 - `test/chat-budget*.test.mjs` — route-specific budgets, retry safeguards, and optional pi streaming integration
 - `test/service-tier.test.mjs` — runtime switch integration test

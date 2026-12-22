@@ -250,15 +250,13 @@ test("merges both hosts and serves each model from a host that lists it, in eith
   await commands.get("nano-gpt-subscription").handler("off", ctx({ id: mimo.id, provider: "nano-gpt" }).ctx);
   assert.equal(providers.at(-1).baseUrl, paygo(DIRECT));
   assert.equal(providers.at(-1).getModels().length, 6);
-  // Each registration asks both hosts. Long-context rates are looked up where the
-  // model is served; /nano-gpt-provider discovers the current model even without a UI.
+  // Only the restart reused a snapshot. Explicit switches still ask both hosts;
+  // /nano-gpt-provider checks live metadata even without a UI.
   assert.deepEqual(requests, [
     `${paygo(DIRECT)}/models?detailed=true`,
     `${paygo(WEBSITE)}/models?detailed=true`,
     providerUrl(DIRECT, haiku.id),
     providerUrl(DIRECT, mimo.id), providerUrl(WEBSITE, mimo.id),
-    `${subscription(DIRECT)}/models?detailed=true`,
-    `${subscription(WEBSITE)}/models?detailed=true`,
     `${subscription(DIRECT)}/models?detailed=true`,
     `${subscription(WEBSITE)}/models?detailed=true`,
     `${paygo(DIRECT)}/models?detailed=true`,
