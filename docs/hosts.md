@@ -101,10 +101,15 @@ If the cache directory is not writable, live discovery can still work.
 
 ## Interrupted requests
 
-**Check usage before resubmitting a prompt whose reply was lost.** NanoGPT
-may have processed the request. If a chat POST loses its reply or the stream
-breaks, the extension reports uncertain billing and blocks automatic transport
-and agent retries. It does not replay the request on another host.
+If NanoGPT closes the chat connection (`UND_ERR_SOCKET` or `other side closed`),
+Pi sessions and subagents retry the interrupted turn using Pi’s normal backoff
+and retry limit. The extension does not resend the POST itself or switch hosts
+mid-run. To disable automatic retries for all transient errors, set
+`retry.enabled` to `false` in Pi’s `settings.json`.
+
+**An interrupted attempt may still be charged, even if a retry succeeds.**
+For other lost replies, the extension reports “Billing is uncertain” and
+blocks automatic retries. Check NanoGPT usage before resubmitting manually.
 
 Explicit HTTP rejections can still follow Pi’s retry policy or trigger
 [same-host output budget recovery](models.md#output-limits).

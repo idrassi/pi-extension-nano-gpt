@@ -139,9 +139,9 @@ Recovery requires HTTP 400, code `unsupported_parameter` or
    can be omitted so NanoGPT chooses. Explicit or context-limited budgets
    are never dropped or increased.
 
-Recovery makes at most three retries on the same host. Only the budget
-changes. The extension does not cache a route’s limit or replay a started
-stream. See [Interrupted requests](hosts.md#interrupted-requests) for lost replies.
+Budget recovery makes at most three retries on the same host. Only the budget
+changes. The extension does not cache a route’s limit. Pi handles
+[interrupted connections](hosts.md#interrupted-requests) separately.
 
 A full **context window** is a different error. The extension normalizes
 upstream context-length errors so Pi can compact the conversation and retry.

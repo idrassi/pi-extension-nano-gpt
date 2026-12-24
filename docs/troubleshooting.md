@@ -66,7 +66,8 @@ the [token scope and account](billing.md#management-token).
 | Neither host connects | Check DNS and network access. IPv6-only networks may require DNS64/NAT64 or a proxy with IPv4 access. Switching to `website` alone won’t fix IPv4 reachability. |
 | HTTP 413 | Reduce the request size or use [the direct host](hosts.md#choose-a-host) if it offers the model. |
 | Output budget rejected | Check [route-specific limits](models.md#output-limits). A lower explicit output cap may be necessary. |
-| Billing is uncertain | Check usage before resubmitting. A [lost chat reply](hosts.md#interrupted-requests) is not replayed on another host. |
+| `UND_ERR_SOCKET` or `other side closed` | Pi [retries the chat turn](hosts.md#interrupted-requests) automatically. If it stops, check `retry.enabled` and `retry.maxRetries` in Pi’s `settings.json`. |
+| Billing is uncertain | Pi won’t retry this lost reply automatically. Check usage before resubmitting. |
 
 ## Billing and web tools
 

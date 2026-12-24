@@ -45,7 +45,7 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   let slowCatalogue;
   let downloading = false;
   let probeCount = 0;
-  let interruptStream = false;
+  let streamError;
   let updated = false;
   const posts = [];
   const lookups = [];
@@ -81,10 +81,15 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
     const body = await req.json();
     posts.push({ url: req.url, id: body.model, pin: req.headers.get("x-provider"), budget: body.max_completion_tokens ?? body.max_tokens });
     if (directDown && url.origin === direct) throw new TypeError("connection lost");
-    if (interruptStream) {
-      interruptStream = false;
-      return new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("terminated")); } }),
-        { headers: { "Content-Type": "text/event-stream" } });
+    if (streamError) {
+      const error = streamError;
+      streamError = undefined;
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'));
+        },
+        pull(controller) { controller.error(error); },
+      }), { headers: { "Content-Type": "text/event-stream" } });
     }
     if (rejectNext) {
       const switchMode = rejectNext;
@@ -201,7 +206,7 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   assert.equal(posts[6].url, `${website}/api/v1/chat/completions`, "switch only after discovery and the run finish");
 
   const websiteCached = get(moving);
-  interruptStream = true;
+  streamError = new TypeError("terminated");
   updated = true;
   await session.prompt("broken response stream");
   assert.equal(posts.length, 8, "a dropped stream may have been billed too");
@@ -215,10 +220,28 @@ test("Pi AgentSession: scoped models, removed models and in-flight rejections re
   assert.equal(posts[9].budget, 1024, "scoped model picks up a lower limit even on the same host");
   assert.ok(Math.abs(refreshed.usage.cost.input - 0.00002) < 1e-12, "use the refreshed catalogue rate");
 
+  // Reproduce Node's nested Undici error after the first SSE delta. Pi, not
+  // the transport, should discard the partial answer and retry the turn.
+  const retries = [];
+  const stopListening = session.subscribe((event) => {
+    if (event.type === "auto_retry_start") retries.push(event.errorMessage);
+  });
+  const cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+  streamError = new TypeError("terminated", { cause });
+  await session.prompt("recover from a closed socket");
+  stopListening();
+  const answer = session.messages.at(-1);
+  assert.equal(answer.stopReason, "stop", answer.errorMessage);
+  assert.deepEqual(answer.content, [{ type: "text", text: "OK" }]);
+  assert.equal(retries.length, 1);
+  assert.match(retries[0], /terminated: other side closed \(UND_ERR_SOCKET\)/);
+  assert.equal(posts.length, 12);
+  assert.deepEqual(posts[11], posts[10], "retry keeps the original host, model, pin and budget");
+
   empty = true;
   await session.prompt("/nano-gpt-subscription on");
   assert.equal(runtime.getModels("nano-gpt").length, 0);
   const blocked = await runtime.completeSimple(cached, context, { maxRetries: 0 });
   assert.equal(blocked.stopReason, "error");
-  assert.equal(posts.length, 10, "even an empty provider must not fall through to a built-in API via models.json");
+  assert.equal(posts.length, 12, "even an empty provider must not fall through to a built-in API via models.json");
 });

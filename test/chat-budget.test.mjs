@@ -207,6 +207,39 @@ test("unrelated errors, begun streams and ambiguous requests pass through unchan
   }
 });
 
+test("only identified chat socket closures opt into Pi's agent retries", async (t) => {
+  async function* interrupted(_model, { detail, reason = "error" }, options) {
+    await post(options.fetch);
+    yield { type: "error", reason, error: { stopReason: reason, errorMessage: detail } };
+  }
+  const guard = {
+    assertCurrent() {},
+    invalidate: t.mock.fn(),
+    async *lazyStream(_model, load) { yield* await load(); },
+  };
+  const chat = withBudgetRecovery({ stream: interrupted, streamSimple: interrupted }, base, [], notPinned, guard);
+  const fetch = t.mock.fn(async () => new Response());
+  for (const [method, detail] of [
+    ["stream", "terminated: other side closed (UND_ERR_SOCKET)"],
+    ["streamSimple", "other side closed"],
+    ["streamSimple", "UND_ERR_SOCKET"],
+  ]) {
+    const [event] = await Array.fromAsync(chat[method](model, { detail }, { fetch }));
+    assert.match(event.error.errorMessage, /connection closed/i);
+    assert.doesNotMatch(event.error.errorMessage, /billing/i);
+    assert.ok(event.error.errorMessage.includes(detail));
+  }
+  for (const detail of ["terminated", "connection lost", "timeout", "UND_ERR_SOCKET_TIMEOUT"]) {
+    const [event] = await Array.fromAsync(chat.streamSimple(model, { detail }, { fetch }));
+    assert.match(event.error.errorMessage, /Billing is uncertain/);
+  }
+  const aborted = { reason: "aborted", detail: "other side closed (UND_ERR_SOCKET)" };
+  const [event] = await Array.fromAsync(chat.streamSimple(model, aborted, { fetch }));
+  assert.equal(event.error.errorMessage, aborted.detail);
+  assert.equal(guard.invalidate.mock.callCount(), 7, "invalidate the route for failures, not cancellations");
+  assert.equal(fetch.mock.callCount(), 8, "the extension never resends a dropped chat itself");
+});
+
 test("cancellation during pinned limit discovery stops before a second POST", async () => {
   const controller = new AbortController();
   let posts = 0;

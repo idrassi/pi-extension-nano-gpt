@@ -72,6 +72,15 @@ interface ChatGuard {
 
 const UNCONFIRMED = "NanoGPT did not return a complete reply. Billing is uncertain; check usage before resubmitting.";
 
+function interruptedReply(detail?: string): string {
+  // Pi treats "billing" as a permanent account error. For an Undici socket
+  // closure, keep the cost warning but let Pi retry the turn with backoff.
+  if (detail && /\b(?:UND_ERR_SOCKET|other side closed)\b/i.test(detail)) {
+    return `NanoGPT connection closed: ${detail}. This attempt may still be charged.`;
+  }
+  return detail ? `${UNCONFIRMED} ${detail}` : UNCONFIRMED;
+}
+
 /** Decorate only this provider's Chat Completions transport. Pi still owns
  * authentication, message conversion, stream events, cancellation and usage.
  * `baseUrl` lists every base URL whose Chat Completions rejections belong to
@@ -172,15 +181,12 @@ export function withBudgetRecovery(
     const delivery = { uncertain: false };
     const source = api[method](model, ctx, { ...options, fetch: fetchFor(model, options, method === "streamSimple", delivery) });
     if (!guard) return source;
-    // Pi also retries at the agent level. Surface an interrupted POST or
-    // stream as a billing warning (non-retryable), not a transient error.
     // A caller abort stays an abort; an SDK timeout is not a caller abort.
     async function* events() {
       for await (const event of source) {
         if (event.type === "error" && event.reason === "error" && delivery.uncertain && !options?.signal?.aborted) {
           guard?.invalidate();
-          const detail = event.error.errorMessage;
-          yield { ...event, error: { ...event.error, errorMessage: detail ? `${UNCONFIRMED} ${detail}` : UNCONFIRMED } };
+          yield { ...event, error: { ...event.error, errorMessage: interruptedReply(event.error.errorMessage) } };
         } else yield event;
       }
     }
