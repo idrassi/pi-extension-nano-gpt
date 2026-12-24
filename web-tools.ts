@@ -223,7 +223,7 @@ async function request(options: WebToolOptions, path: string, body: JsonObject, 
   try {
     apiKey = (await options.getApiKey(ctx, combined))?.trim();
     checkAllowed();
-    if (!apiKey || /^REPLACE_WITH/i.test(apiKey)) throw new Error("No NanoGPT API key configured; configure NanoGPT in pi or set NANO_GPT_API_KEY / nano-gpt.json and /reload");
+    if (!apiKey || /^REPLACE_WITH/i.test(apiKey)) throw new Error("No NanoGPT API key configured; run /login nano-gpt or set NANO_GPT_API_KEY");
     const preferred = transport.directHost ? DIRECT_HOST : WEBSITE_HOST;
     const { host, probed } = options.hosts
       ? await options.hosts.webHost(preferred, combined) : { host: preferred, probed: false };

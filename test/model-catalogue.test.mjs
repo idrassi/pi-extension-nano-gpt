@@ -105,7 +105,7 @@ async function start(t, respond = () => undefined, config = {}) {
   process.env.PI_CODING_AGENT_DIR = configDir;
   process.env.NANO_GPT_API_KEY = "test-key";
   const configPath = join(configDir, "nano-gpt.json");
-  writeFileSync(configPath, JSON.stringify({ apiKey: "test-key", ...config }));
+  writeFileSync(configPath, JSON.stringify(config));
 
   const requests = [];
   t.mock.method(globalThis, "fetch", async (input, init) => {
@@ -135,7 +135,7 @@ async function start(t, respond = () => undefined, config = {}) {
     registerProvider(provider) { providers.push(provider); },
     on(name, handler) { handlers.set(name, handler); },
   };
-  // KEY_FILE is resolved at module load. Don't reuse a deleted fixture's path.
+  // CONFIG_FILE is resolved at module load. Don't reuse a deleted fixture's path.
   const entry = new URL("../index.ts", import.meta.url);
   entry.searchParams.set("fixture", configDir);
   const { default: loadExtension } = await import(entry.href);

@@ -51,7 +51,7 @@ export async function resolveWebApiKey(
   // base URL, or environment (routing/tier/management settings) into requests.
   const resolvedKey = resolution?.auth?.apiKey;
   const key = typeof resolvedKey === "string" ? resolvedKey.trim() : undefined;
-  if (!key) throw new Error("No NanoGPT API key resolved by Pi; check Pi's NanoGPT authentication");
+  if (!key) throw new Error("No NanoGPT API key resolved by Pi; check /nano-gpt-keys or run /login nano-gpt");
   return key;
 }
 

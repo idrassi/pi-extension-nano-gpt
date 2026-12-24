@@ -32,8 +32,9 @@ at upstream list price — as a pi provider.
   on every host that lists them (`available: false`) are hidden; models a
   lagging host has not dropped yet are kept, not pruned. See
   [API host selection](#api-host-selection) for fallback and manual overrides.
-- **Auth:** `Authorization: Bearer <key>`, read from `~/.pi/agent/nano-gpt.json`
-  or `NANO_GPT_API_KEY` (see [Add your API key](#add-your-api-key)).
+- **Auth:** `Authorization: Bearer <key>`. Save named keys with `/login nano-gpt`
+  and switch with `/nano-gpt-keys`, or set `NANO_GPT_API_KEY`
+  (see [Add your API key](#add-your-api-key)).
 - **Catalogue and metadata:** `GET /models?detailed=true` supplies each model's
   context window, max output, pricing, and capabilities ([docs](https://docs.nano-gpt.com/api-reference/endpoint/models)).
   Pi and its subagents reuse a [shared startup snapshot](#catalogue-cache)
@@ -91,7 +92,7 @@ git clone https://github.com/idrassi/pi-extension-nano-gpt.git
 mkdir -p ~/.pi/agent/extensions/nano-gpt
 cp pi-extension-nano-gpt/index.ts pi-extension-nano-gpt/chat-budget.ts \
   pi-extension-nano-gpt/api-hosts.ts pi-extension-nano-gpt/catalogue-cache.ts \
-  pi-extension-nano-gpt/web-tools.ts \
+  pi-extension-nano-gpt/inference-keys.ts pi-extension-nano-gpt/web-tools.ts \
   pi-extension-nano-gpt/web-auth.ts pi-extension-nano-gpt/web-output.ts \
   pi-extension-nano-gpt/package.json ~/.pi/agent/extensions/nano-gpt/
 ```
@@ -115,29 +116,76 @@ are guaranteed to hot-reload.
 
 ## Add your API key
 
-Create `~/.pi/agent/nano-gpt.json` with your key from <https://nano-gpt.com/api>:
+Get your inference keys from <https://nano-gpt.com/api>. In pi, run
+`/login nano-gpt` (or `/login` → API key → Nano-GPT). No environment variable
+or config file is required.
 
-```json
-{
-  "apiKey": "sk_your_real_nano_gpt_key"
-}
+1. Enter a name like `Personal` or `Work`, then paste the key at the API key prompt.
+2. Choose **Add another key** to repeat, or **Finish adding keys**. If you have
+   several keys, choose the default for sessions without an explicit selection.
+3. Select a NanoGPT model with `/model`. No `/reload` is needed.
+
+Running `/login` again adds to the saved keys. Cancelling the login before
+finishing discards the new entries. Names are case-insensitive and must be
+unique. Use up to 48 letters, numbers, spaces, dots, `_` or `-`, starting with
+a letter or number. Names starting with `sk-` or `sk_` are rejected.
+
+### Choose and manage named keys
+
+Start a session with a saved **name**, not a secret:
+
+```sh
+pi --nano-gpt-key Work
 ```
 
-Then run `/reload` in pi (or restart it). If `PI_CODING_AGENT_DIR` is set, the
-file lives in that directory instead of `~/.pi/agent/`.
+Run `/nano-gpt-keys` for the picker and management menu, or use a subcommand:
 
-Alternatively, `export NANO_GPT_API_KEY=...` takes precedence over the file.
-Pi's stored `/login` credentials and runtime key overrides take precedence over
-this provider configuration when resolving inference, web-tool, and ZDR credentials.
+| Command | Effect |
+|---|---|
+| `/nano-gpt-keys list` | Show the active key and saved names, marking the default. |
+| `/nano-gpt-keys use Work` | Pin `Work` for this session, starting with the next request. |
+| `/nano-gpt-keys reset` | Clear the pin and follow the default again. |
+| `/nano-gpt-keys add` | Prompt for a name and key to save in pi's `auth.json`. |
+| `/nano-gpt-keys rename Work` | Prompt for a new name. Sessions using the key keep using it. |
+| `/nano-gpt-keys default Work` | Set the shared default. Pinned sessions keep their selection. |
+| `/nano-gpt-keys delete Work` | Confirm removal from pi. **Does not revoke** the key on NanoGPT. |
+
+The footer shows the key name while a NanoGPT model is active. A selection
+made with the flag or `use` follows the session branch across `/reload` and
+`/resume`. Other sessions keep their own selections. The choice applies to
+inference, paid web tools and `/nano-gpt-zdr`; it does not change requests
+already sent, the billing mode, or your separate Management API token.
+
+Deleting the default promotes the next saved key. Deleting the key pinned in
+this session clears its pin. If another session deletes your pinned key, new
+requests fail rather than charging another account. Choose another name or
+run `/nano-gpt-keys reset`. `/logout` → Nano-GPT removes **all** NanoGPT keys
+from pi's `auth.json`, not `nano-gpt.json` or the environment. A previous
+single pi login appears as `login` and can be renamed.
+
+### Migrating a legacy inference key
+
+Storing inference keys in `~/.pi/agent/nano-gpt.json` is **deprecated**. The
+extension still reads an existing single key during migration, but the key
+manager and startup flag only accept keys saved in pi.
+
+1. Run `/login nano-gpt`, give your existing key a name and paste it at the key prompt.
+2. Verify the named key is active with `/nano-gpt-keys list`.
+3. Remove the old `apiKey` field (or its legacy spelling) from `nano-gpt.json`.
+   Keep settings like `apiHost`, `subscriptionOnly`, routing and `managementToken`.
+   If the entire file was a single JSON string, you can delete that file.
+
+Pi doesn't remove the old key automatically. If left in place, it could become
+active again after logout. If `PI_CODING_AGENT_DIR` is set, look in that
+directory instead of `~/.pi/agent/`.
 
 ## API host selection
 
-In `~/.pi/agent/nano-gpt.json`, optionally add `apiHost` alongside the key,
-then run `/reload` or restart pi:
+In `~/.pi/agent/nano-gpt.json`, optionally set `apiHost`, then run `/reload`
+or restart pi:
 
 ```json
 {
-  "apiKey": "sk_your_real_nano_gpt_key",
   "apiHost": "auto"
 }
 ```
@@ -224,11 +272,10 @@ updates that exact key through the
 Both the usage lookup and the website-only Management API use
 `https://nano-gpt.com`, even when `apiHost` is `direct`.
 Each command resolves NanoGPT's current pi credential, even when another provider's
-model is selected, then discovers its key ID afresh. Stored `/login` and runtime
-credentials win over environment/file configuration. Registered-provider auth
-failures never silently select an environment key from a different account;
-environment/file fallback is used only when NanoGPT is not registered. Runtime-only
-credentials are supported without an env/file key.
+model is selected, then discovers its key ID afresh. It uses the same
+[key resolution order](#key-resolution-and-security) as chat. Registered-provider auth
+failures never silently select a different account. Runtime-only credentials
+are supported without a saved key.
 
 If credentials change during a control-plane read or the interactive picker, the
 command refuses to submit the policy update and asks you to run it again for the
@@ -251,11 +298,10 @@ provide it either as an environment variable:
 export NANO_GPT_MANAGEMENT_TOKEN=sk-nano-mgmt-your_token
 ```
 
-or alongside the inference key in `~/.pi/agent/nano-gpt.json`:
+or in `~/.pi/agent/nano-gpt.json`:
 
 ```json
 {
-  "apiKey": "sk-nano-your_inference_key",
   "managementToken": "sk-nano-mgmt-your_management_token"
 }
 ```
@@ -313,9 +359,9 @@ or base URL in `models.json`. The extension uses a private dispatch ID
 when the catalogue is empty. Chat requests and transcripts still use pi's
 OpenAI Chat Completions adapter.
 
-Without an env/file key at startup, the command still changes and persists
-the paid-web-tool guard, but does not reconfigure an independently registered
-inference provider. The status bar identifies that case.
+If no local inference catalogue is configured, the command still changes and
+persists the paid-web-tool guard. It does not reconfigure an independently
+registered inference provider.
 
 ## Web tools
 
@@ -335,12 +381,10 @@ public pages, map/crawl a site, retrieve video transcripts, or research a topic:
 | `nano_gpt_web_research` | Produce a cited multi-source report via Sofya | `POST https://api.nano-gpt.com/api/web` |
 
 When the NanoGPT provider is registered, all tools resolve its credential through
-pi at execution time, including stored `/login` or runtime credentials that take
-precedence over `NANO_GPT_API_KEY` / `nano-gpt.json`. This remains true when the
-active model belongs to another provider. A registered provider's missing or
-failed authentication never silently falls back to another key/account. Only
-when the NanoGPT provider is absent do the tools use the environment/file key
-directly. They never use the Management API token or forward inference-specific
+pi at execution time, following the same [key selection and overrides](#key-resolution-and-security)
+as chat. This remains true when the active model belongs to another provider.
+A registered provider's missing or failed authentication never silently falls
+back to another account. Tools never use the Management API token or forward inference-specific
 headers, routing pins, service tiers, or Claude caching controls. They do not
 change inference requests or silently add `:online` / `scraping` options.
 Without a key, calls fail rather than making an unauthenticated request.
@@ -714,10 +758,20 @@ not trigger discovery.
 
 ## Key resolution and security
 
-The file key is backfilled into `process.env.NANO_GPT_API_KEY` so the provider
-resolves it per request (no escaping issues). Side effect: a file-only key becomes
-visible to subprocesses spawned by pi (e.g. `bash` commands like `env`). If the key
-was already exported in your shell this changes nothing.
+Pi runtime overrides (such as `--api-key`) take priority over a session pin,
+then the pi login default, then `NANO_GPT_API_KEY`. A [legacy inference key](#migrating-a-legacy-inference-key)
+is read only as a last resort during migration. Remove a runtime override before
+switching keys. Failed stored credentials and missing pins never silently select
+another account.
+
+Keys added via `/login` or `/nano-gpt-keys add` share the `nano-gpt` credential in pi's
+`~/.pi/agent/auth.json` (`PI_CODING_AGENT_DIR` overrides the directory).
+Keep that file and any `nano-gpt.json` containing secrets private. The extension
+stores only a key ID in session entries and does not export file or saved keys
+to subprocesses. Names are visible in the UI and completions; do not use a
+secret as a name or put it on a command line. `/nano-gpt-keys add` masks key
+entry in the terminal. Pi's native `/login` dialog and RPC clients control
+their own input display and may show what you paste.
 
 The optional `managementToken` is read only when `/nano-gpt-zdr` runs and is
 never backfilled into the environment. It must have `api_keys:write`, which also
@@ -737,12 +791,13 @@ credential resolution, chat streaming, ZDR command integration, and argument val
 PI_TEST_RUNTIME_DIR=/path/to/node_modules/@earendil-works/pi-coding-agent npm run check
 ```
 
-These tests use in-memory credentials and mocked transport; they do not submit
+These tests use in-memory or temporary credentials and mocked transport; they do not submit
 billable API calls or verify NanoGPT's server-side spending enforcement.
 
 ## Files
 
 - `index.ts` — provider registration, preferences, commands, and hooks
+- `inference-keys.ts` — named credentials, login, key selection and management
 - `api-hosts.ts` — host selection, public catalogue discovery and reachability checks
 - `catalogue-cache.ts` — public metadata validation, shared snapshots and refresh locking
 - `chat-budget.ts` — chat delivery safeguards and request-local output budget recovery
@@ -750,6 +805,7 @@ billable API calls or verify NanoGPT's server-side spending enforcement.
 - `web-auth.ts` — request-time NanoGPT credential resolution through pi
 - `web-output.ts` — response complexity limits, bounded serialization, and best-effort artifacts
 - `package.json` — pi extension manifest and check script (no npm dependencies)
+- `test/inference-keys*.test.mjs` — key management, session isolation and offline pi login/chat integration
 - `test/api-hosts.test.mjs` — reachability, recovery and web submission safety
 - `test/model-catalogue.test.mjs` — dual-host discovery, pins and catalogue switching
 - `test/catalogue-cache.test.mjs` — offline startup, expiry, failure and cross-process refresh tests

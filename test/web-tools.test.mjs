@@ -405,11 +405,16 @@ test("extension integration: file key, any selected model, live billing switch, 
       getProvider(name) { assert.equal(name, "nano-gpt"); return registeredProvider; },
       async getProviderAuth(name) {
         assert.equal(name, "nano-gpt");
-        return { auth: { apiKey: runtimeKey ?? process.env.NANO_GPT_API_KEY, headers: { "x-routing": "not-for-web" } } };
+        return registeredProvider.auth.apiKey.resolve({
+          ctx: { env: async (key) => process.env[key] },
+          credential: runtimeKey ? { type: "api_key", key: runtimeKey } : undefined,
+          signal: new AbortController().signal,
+        });
       },
     },
   };
   const search = () => tools.get("nano_gpt_web_search").execute("id", { query: "q" }, undefined, undefined, ctx);
+  assert.equal(process.env.NANO_GPT_API_KEY, undefined, "file credentials are not exported to subprocesses");
   const newTools = {
     nano_gpt_web_extract: { url: "https://example.com", prompt: "Extract prices" },
     nano_gpt_site_map: { url: "https://example.com", maxTotalChargeUsd: 0.1 },

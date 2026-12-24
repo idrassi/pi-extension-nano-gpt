@@ -41,11 +41,10 @@
  * "max" when present, else xhigh/high/...), so defaultThinkingLevel "max"
  * always resolves to the model's ceiling.
  *
- * API key configuration: NANO_GPT_API_KEY wins over ~/.pi/agent/nano-gpt.json
- * (see loadKeyFromFile). The file key is backfilled into process.env so the
- * provider's environment credential resolves per request. Pi's stored and
- * runtime credentials take precedence; web tools and ZDR commands resolve that
- * same live NanoGPT credential, independently of the active model provider.
+ * API keys: /login nano-gpt saves named keys in Pi's auth.json. Select one
+ * with --nano-gpt-key NAME or /nano-gpt-keys. Pi runtime overrides win;
+ * NANO_GPT_API_KEY is supported, and the old single config key is read
+ * only for migration. Chat, web tools and ZDR share the live credential.
  *
  * /nano-gpt-subscription selects the subscription catalogue and blocks paid
  * web tools. Neither chat URL enforces a spending limit. Only a key set to
@@ -92,12 +91,7 @@
  *
  * Enable by adding to ~/.pi/agent/settings.json:
  *   { "extensions": ["/path/to/pi-extension-nano-gpt"] }
- * Then /model → nano-gpt/<model-id>. Reload after editing the key file: /reload.
- *
- * NOTE (exposure): backfilling puts a file-only key into process.env, so it
- * becomes visible to subprocesses spawned by pi (including bash-tool commands
- * like `env`/`printenv`). If the key was already exported in your shell this
- * changes nothing; if it lived only in nano-gpt.json, this widens exposure.
+ * Then /login nano-gpt and /model → nano-gpt/<model-id>.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -113,8 +107,9 @@ import {
 } from "./catalogue-cache.ts";
 import { registerWebTools } from "./web-tools.ts";
 import { resolveWebApiKey } from "./web-auth.ts";
+import { createInferenceKeys, piKeyStore } from "./inference-keys.ts";
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -134,8 +129,9 @@ const CHAT_API = "nano-gpt-completions";
 const STATUS_KEY = "nano-gpt";
 
 // Config dir: honors PI_CODING_AGENT_DIR, defaults to ~/.pi/agent.
-const CONFIG_DIR = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-const KEY_FILE = join(CONFIG_DIR, "nano-gpt.json");
+const CONFIG_DIR = process.env.PI_CODING_AGENT_DIR?.replace(/^~(?=[/\\]|$)/, () => homedir())
+  || join(homedir(), ".pi", "agent");
+const CONFIG_FILE = join(CONFIG_DIR, "nano-gpt.json");
 
 // Control-plane and provider metadata timeouts (catalogue budgets are in api-hosts.ts).
 const FETCH_TIMEOUT_MS = 15_000;
@@ -455,48 +451,14 @@ const OVERFLOW_PATTERN =
   /context_length_exceeded|context window (?:exceeds?|limit)|(?:exceeds?|exceeded|longer than)[^.]*(?:context length|token)|maximum context length|prompt is too long|input (?:length|token count)[^.]*exceeds|exceeded model token limit|exceeds? the limit of \d+|too many (?:input )?tokens|reduce the length of the messages/i;
 const RATE_LIMIT_PATTERN = /rate limit|too many requests|throttl|quota|\b429\b|slow down|insufficient/i;
 
-// ---- API key resolution ----------------------------------------------------
-// NANO_GPT_API_KEY env var wins; otherwise fall back to ~/.pi/agent/nano-gpt.json.
-// Supported JSON shapes (mirrors cline.ts convention):
-//   { "apiKey": "..." }          (canonical)
-//   { "api_key": "..." }
-//   { "nanoGptApiKey": "..." }   / { "nano_gpt_api_key": "..." }
-//   { "key": "..." }
-//   "...bare string..."          (the whole file is a JSON string)
-function loadKeyFromFile(): string | undefined {
-  let raw: string;
-  try {
-    raw = readFileSync(KEY_FILE, "utf8");
-  } catch {
-    return undefined;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  if (typeof parsed === "string") return parsed.trim() || undefined;
-  if (parsed && typeof parsed === "object") {
-    const obj = parsed as Record<string, unknown>;
-    for (const field of ["apiKey", "api_key", "nanoGptApiKey", "nano_gpt_api_key", "key"]) {
-      const v = obj[field];
-      if (typeof v === "string" && v.trim()) return v.trim();
-    }
-  }
-  return undefined;
-}
-
-// The key file ships with a template placeholder; treat it as unset so the user
-// gets a clear notification to paste their real key instead of silent 401s.
+// Treat placeholders from older configuration templates as unset.
 function isPlaceholderKey(key: string): boolean {
   return /^REPLACE_WITH/i.test(key.trim());
 }
 
 // ---- Persisted configuration (nano-gpt.json) --------------------------------
-// The key file doubles as the extension's config store; unknown fields ride
-// along untouched on writes. A bare JSON string file (legacy key-only shape) is
-// migrated to { "apiKey": ... } the first time we persist anything.
+// Preserve unknown settings and any existing legacy credential on preference
+// writes. A legacy bare string needs an object wrapper to hold preferences.
 interface RoutingPref {
   provider?: string; // upstream provider id sent as X-Provider (paygo only)
   suffix?: string; // routing preference suffix appended to the model id
@@ -516,30 +478,54 @@ interface PersistedConfig {
   serviceTiers?: Record<string, ServiceTier>; // keyed by exact model id
 }
 
-function readRawConfig(): Record<string, unknown> | undefined {
-  let raw: string;
+function readRawConfig(): Record<string, unknown> {
   try {
-    raw = readFileSync(KEY_FILE, "utf8");
-  } catch {
-    return undefined;
+    const parsed: unknown = JSON.parse(readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, ""));
+    if (typeof parsed === "string") return { apiKey: parsed.trim() };
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
   }
+  // Don't echo JSON parse errors (they can include secrets) or replace a
+  // malformed/unreadable config with an incomplete set of keys or preferences.
+  throw new Error("[nano-gpt] Cannot read nano-gpt.json. Check its permissions and JSON syntax.");
+}
+
+// Compatibility only: recognize the original single-key spellings in their
+// historical order. New credentials belong exclusively to Pi's auth.json.
+function loadLegacyApiKey(): string | undefined {
+  const config = readRawConfig();
+  for (const field of ["apiKey", "api_key", "nanoGptApiKey", "nano_gpt_api_key", "key"]) {
+    const value = config[field];
+    if (typeof value === "string" && value.trim()) {
+      return isPlaceholderKey(value) ? undefined : value.trim();
+    }
+  }
+  return undefined;
+}
+
+function writeRawConfig(config: Record<string, unknown>) {
+  mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  let target = CONFIG_FILE;
+  try { target = realpathSync(CONFIG_FILE); } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const temp = `${target}.${randomUUID()}.tmp`;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
-  } catch {
-    return undefined;
+    writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temp, target);
+  } catch (err) {
+    try { unlinkSync(temp); } catch { /* no temporary file */ }
+    throw err;
   }
 }
 
 // ZDR policy changes use a separate Management API credential. Environment
-// wins, as with the inference key; unlike that key, a file-only management
-// token is not copied into process.env and therefore is not inherited by
-// subprocesses. The token needs the api_keys:write scope.
+// wins over a file-only management token. It needs the api_keys:write scope.
 function loadManagementToken(): string | undefined {
   const envToken = process.env.NANO_GPT_MANAGEMENT_TOKEN?.trim();
   if (envToken) return envToken;
   const obj = readRawConfig();
-  if (!obj) return undefined;
   for (const field of [
     "managementToken",
     "management_token",
@@ -554,7 +540,6 @@ function loadManagementToken(): string | undefined {
 
 function readPersistedConfig(): PersistedConfig {
   const obj = readRawConfig();
-  if (!obj) return {};
   const cfg: PersistedConfig = {};
   if (obj.apiHost !== undefined) {
     if (obj.apiHost !== "auto" && obj.apiHost !== "direct" && obj.apiHost !== "website") {
@@ -589,22 +574,8 @@ function readPersistedConfig(): PersistedConfig {
 }
 
 function savePersistedConfig(patch: PersistedConfig): boolean {
-  const seed: Record<string, unknown> = {};
   try {
-    const parsed: unknown = JSON.parse(readFileSync(KEY_FILE, "utf8"));
-    if (parsed && typeof parsed === "object") {
-      Object.assign(seed, parsed as Record<string, unknown>);
-    } else if (typeof parsed === "string" && parsed.trim()) {
-      seed.apiKey = parsed.trim();
-    }
-  } catch {
-    // Missing/unreadable file: start from scratch.
-  }
-  if (patch.subscriptionOnly !== undefined) seed.subscriptionOnly = patch.subscriptionOnly;
-  if (patch.routing !== undefined) seed.routing = patch.routing; // full map replace
-  if (patch.serviceTiers !== undefined) seed.serviceTiers = patch.serviceTiers; // full map replace
-  try {
-    writeFileSync(KEY_FILE, `${JSON.stringify(seed, null, 2)}\n`, "utf8");
+    writeRawConfig({ ...readRawConfig(), ...patch });
     return true;
   } catch {
     return false;
@@ -905,9 +876,9 @@ function providerRowLabel(row: ProviderRow): string {
   return `${row.provider} · ${providerPrivacyLabel(row)}${price}${quant}${region}`;
 }
 
-type ChatSdk = Pick<typeof import("@earendil-works/pi-ai/compat"), "envApiKeyAuth" | "openAICompletionsApi" | "lazyStream">;
+type ChatSdk = Pick<typeof import("@earendil-works/pi-ai/compat"), "openAICompletionsApi" | "lazyStream">;
 
-export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
+export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk, store = piKeyStore(CONFIG_DIR)) {
   // Persisted prefs (billing mode, routing, and tiers) load before the provider
   // registration so the right base URL and catalogue are used from the start.
   const persisted = readPersistedConfig();
@@ -916,22 +887,23 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   let routingPrefs = persisted.routing ?? {};
   let serviceTiers: Partial<Record<string, ServiceTier>> = persisted.serviceTiers ?? {};
 
-  // Prefer the env var; fall back to the JSON file. Backfilling process.env keeps
-  // the provider's env credential resolving per request.
-  if (!process.env.NANO_GPT_API_KEY) {
-    const fileKey = loadKeyFromFile();
-    if (fileKey) process.env.NANO_GPT_API_KEY = fileKey;
+  // All registrations share the same request-time auth, including after a
+  // catalogue switch. A session selection never changes the process environment.
+  let sdk: ChatSdk | undefined;
+  const keys = createInferenceKeys(pi, store, loadLegacyApiKey, ensureCatalogue, (ctx) => updateStatus(ctx));
+
+  async function ensureCatalogue(signal?: AbortSignal) {
+    if (sdk) return;
+    const adapter = chatSdk ?? await import("@earendil-works/pi-ai/compat");
+    signal?.throwIfAborted();
+    sdk = adapter;
+    try {
+      await registerProviderForMode(subscriptionOnly, "startup", signal);
+    } finally {
+      if (!active && !refresh) sdk = undefined; // allow retry after cancelled login
+    }
   }
 
-  const apiKey = process.env.NANO_GPT_API_KEY;
-  const keyMissing = !apiKey || isPlaceholderKey(apiKey);
-  if (keyMissing) {
-    console.error(`[nano-gpt] no NANO_GPT_API_KEY env var and no key in ${KEY_FILE}`);
-  }
-
-  // Pi can keep old model objects in a session's --models scope even after a
-  // provider is replaced. Only the current registration may start a request.
-  const sdk = keyMissing ? undefined : chatSdk ?? await import("@earendil-works/pi-ai/compat");
   // Pi preserves the cost object when applying models.json overrides unless
   // the user specifies their own rates. Track catalogue rates across refreshes
   // without retaining old registrations or overwriting such custom pricing.
@@ -1029,7 +1001,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       id: PROVIDER_ID,
       name: "Nano-GPT",
       baseUrl: base,
-      auth: { apiKey: sdk.envApiKeyAuth("Nano-GPT API key", ["NANO_GPT_API_KEY"]) },
+      auth: { apiKey: keys.auth },
       getModels: () => chatModels,
       stream: (m, ctx, opts) => chat.stream(currentModel(m), ctx, opts),
       streamSimple: (m, ctx, opts) => chat.streamSimple(currentModel(m), ctx, opts),
@@ -1123,18 +1095,22 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
 
   // The initial registration and explicit switches must be ready before the
   // first request in the new mode. A superseded switch can never publish.
-  async function registerProviderForMode(subscription: boolean, reason: "startup" | "switch") {
+  async function registerProviderForMode(subscription: boolean, reason: "startup" | "switch", login?: AbortSignal) {
     cancelRefresh();
     active = undefined;
-    refresh = new AbortController();
-    const { signal } = refresh;
-    const catalogue = await loadCatalogue(subscription, signal, reason);
-    if (signal.aborted || !catalogue) return;
-    refresh = undefined;
-    return publish(catalogue);
+    const controller = new AbortController();
+    refresh = controller;
+    const signal = login ? AbortSignal.any([controller.signal, login]) : controller.signal;
+    try {
+      const catalogue = await loadCatalogue(subscription, signal, reason);
+      if (!signal.aborted && catalogue) return publish(catalogue);
+    } finally {
+      if (refresh === controller) refresh = undefined;
+    }
   }
 
-  if (!keyMissing) await registerProviderForMode(subscriptionOnly, "startup");
+  // A stored /login key alone is sufficient for startup model selection.
+  if (store.read()?.type === "api_key" || keys.fallback()) await ensureCatalogue();
 
   // Standalone, separately billed tools work with any active model. Resolve
   // Pi's current NanoGPT inference credential (including /login/runtime keys),
@@ -1142,9 +1118,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // provider routing/tier/management headers into standalone requests.
   registerWebTools(pi, {
     hosts,
-    getApiKey: (ctx, signal) => resolveWebApiKey(
-      ctx, () => process.env.NANO_GPT_API_KEY?.trim() || loadKeyFromFile(), signal,
-    ),
+    getApiKey: (ctx, signal) => resolveWebApiKey(ctx, keys.fallback, signal),
     isSubscriptionOnly: () => subscriptionOnly,
   });
 
@@ -1168,7 +1142,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       return;
     }
     let label: string;
-    if (keyMissing) {
+    if (!sdk) {
       label = `web tools ${subscriptionOnly ? "blocked" : "allowed"} · inference mode external`;
     } else if (!active) {
       label = "refreshing catalogue";
@@ -1184,6 +1158,8 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     }
     const tier = serviceTiers[modelInUse.id];
     if (tier) label += ` · tier ${tier}`;
+    const keyName = sdk && keys.label();
+    if (keyName) label += ` · key ${keyName}`;
     // Theme colors only in TUI mode; RPC clients get the plain string (theme
     // ANSI codes would otherwise leak into extension_ui_request payloads).
     const themed =
@@ -1255,7 +1231,10 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     publishPending(ctx);
     void refreshInBackground(ctx);
   }
-  pi.on("before_agent_start", (_event, ctx) => betweenRuns(ctx));
+  pi.on("before_agent_start", (_event, ctx) => {
+    updateStatus(ctx); // /login and /logout may have changed the default
+    betweenRuns(ctx);
+  });
   pi.on("agent_settled", (_event, ctx) => betweenRuns(ctx));
   pi.on("session_shutdown", cancelRefresh);
 
@@ -1274,7 +1253,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     }
     updateStatus(ctx);
     if (savePersistedConfig({ routing })) return true;
-    ctx.ui.notify(`[nano-gpt] could not write routing prefs to ${KEY_FILE}`, "warning");
+    ctx.ui.notify(`[nano-gpt] could not write routing prefs to ${CONFIG_FILE}`, "warning");
     return false;
   };
 
@@ -1286,7 +1265,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
     else delete tiers[modelId];
     serviceTiers = tiers;
     if (!savePersistedConfig({ serviceTiers: tiers })) {
-      ctx.ui.notify(`[nano-gpt] could not write ${KEY_FILE} — tier choice reverts on reload`, "warning");
+      ctx.ui.notify(`[nano-gpt] could not write ${CONFIG_FILE} — tier choice reverts on reload`, "warning");
     }
     updateStatus(ctx);
   };
@@ -1330,16 +1309,13 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       }
       subscriptionOnly = next;
       if (!savePersistedConfig({ subscriptionOnly })) {
-        ctx.ui.notify(`[nano-gpt] could not write ${KEY_FILE} — mode reverts on reload`, "warning");
+        ctx.ui.notify(`[nano-gpt] could not write ${CONFIG_FILE} — mode reverts on reload`, "warning");
       }
       updateStatus(ctx); // the paid-tool guard changes before any catalogue I/O
-      // Tools can use stored/runtime credentials even when this extension has
-      // no env/file key and did not register an inference provider. The local
-      // spending guard must remain usable; do not overwrite another provider
-      // registration or imply that its inference billing URL was changed.
-      if (keyMissing) {
+      // The local spending guard must also work with an external provider.
+      if (!sdk) {
         ctx.ui.notify(
-          `[nano-gpt] paid web tools ${next ? "BLOCKED" : "ALLOWED"}. No env/file inference key was configured at startup; inference provider configuration was not changed. Verify its billing mode separately.`,
+          `[nano-gpt] paid web tools ${next ? "BLOCKED" : "ALLOWED"}. No local catalogue loaded; inference provider configuration was not changed. Verify its billing mode separately.`,
           "warning",
         );
         return;
@@ -1375,7 +1351,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         .filter((v) => v.startsWith(prefix))
         .map((v) => ({ value: v, label: v })),
     handler: async (args, ctx) => {
-      if (keyMissing) {
+      if (!sdk) {
         ctx.ui.notify("[nano-gpt] no API key — configure one first", "warning");
         return;
       }
@@ -1434,7 +1410,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       const managementToken = loadManagementToken();
       if (!managementToken) {
         ctx.ui.notify(
-          `[nano-gpt] ZDR switching needs an api_keys:write Management API token in NANO_GPT_MANAGEMENT_TOKEN or ${KEY_FILE} ("managementToken")`,
+          `[nano-gpt] ZDR switching needs an api_keys:write Management API token in NANO_GPT_MANAGEMENT_TOKEN or ${CONFIG_FILE} ("managementToken")`,
           "warning",
         );
         return;
@@ -1458,7 +1434,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
       const notify = (message: string, type: "info" | "warning" | "error") => ctx.ui.notify(safe(message), type);
       const resolveKey = async (): Promise<string> => {
         const key = await resolveWebApiKey(
-          ctx, () => process.env.NANO_GPT_API_KEY?.trim() || loadKeyFromFile(), AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          ctx, keys.fallback, AbortSignal.timeout(FETCH_TIMEOUT_MS),
         );
         if (!key || isPlaceholderKey(key)) throw new Error("no NanoGPT inference API key is configured");
         secrets.add(key);
@@ -1539,7 +1515,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         .filter((v) => v.startsWith(prefix))
         .map((v) => ({ value: v, label: v })),
     handler: async (args, ctx) => {
-      if (keyMissing) {
+      if (!sdk) {
         ctx.ui.notify("[nano-gpt] no API key — configure one first", "warning");
         return;
       }
@@ -1630,7 +1606,7 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
         .filter((v) => v.startsWith(prefix))
         .map((v) => ({ value: v, label: v })),
     handler: async (args, ctx) => {
-      if (keyMissing) {
+      if (!sdk) {
         ctx.ui.notify("[nano-gpt] no API key — configure one first", "warning");
         return;
       }
@@ -1763,15 +1739,34 @@ export default async function (pi: ExtensionAPI, chatSdk?: ChatSdk) {
   // Surface setup status in the TUI on startup/reload, and refresh the footer
   // routing indicator for the restored model.
   pi.on("session_start", (event, ctx) => {
+    // With no credential, wait for the registry so we don't replace another
+    // extension's NanoGPT provider. Offer /login without any discovery I/O.
+    if (!sdk && !ctx.modelRegistry.getProvider(PROVIDER_ID)) {
+      const unconfigured = (): never => { throw new Error("[nano-gpt] Run /login nano-gpt first."); };
+      pi.registerProvider({
+        id: PROVIDER_ID, name: "Nano-GPT", auth: { apiKey: keys.auth },
+        getModels: () => [], stream: unconfigured, streamSimple: unconfigured,
+      });
+    }
+    keys.restore(ctx, event.reason === "startup");
     // The factory also runs for --list-models, sometimes without a session
     // or a shutdown event. Start background work only in a live session.
     void refreshInBackground(ctx, event.reason);
     updateStatus(ctx);
     if (!ctx.hasUI) return;
     if (event.reason !== "startup" && event.reason !== "reload") return;
-    if (keyMissing) {
+    if (loadLegacyApiKey()) {
       ctx.ui.notify(
-        `[nano-gpt] No env/file inference key found; this extension did not register an inference provider. Web tools can still use independently registered NanoGPT runtime credentials (currently ${subscriptionOnly ? "blocked" : "allowed"}). Set NANO_GPT_API_KEY or add a key to ${KEY_FILE} to configure inference here.`,
+        "[nano-gpt] Inference keys in nano-gpt.json are deprecated. Save any key you still need with /login nano-gpt, " +
+        "then remove the old key from nano-gpt.json. Keep your other settings.",
+        "warning",
+      );
+    }
+    if (!sdk) {
+      ctx.ui.notify(
+        ctx.modelRegistry.getProvider(PROVIDER_ID)?.auth?.apiKey?.login === keys.auth.login
+          ? "[nano-gpt] Run /login nano-gpt or /nano-gpt-keys add to set up inference."
+          : `[nano-gpt] External inference provider; paid web tools ${subscriptionOnly ? "blocked" : "allowed"}.`,
         "warning",
       );
       return;
